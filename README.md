@@ -4,7 +4,16 @@ A Windhawk mod for Windows 11 File Explorer. The goal is browser-style closed-ta
 
 ## Current status
 
-Development version (v0.4.5). Press Ctrl+Shift+T in an active Explorer window to reopen the last closed folder tab (including This PC). Enable **Restore all closed tabs** in Windhawk settings to reopen the entire stored history with one shortcut (oldest first). A batch stops on an unconfirmed restoration and retains remaining entries. Press Ctrl+Shift+Y to open the compact, searchable Recently closed tabs flyout. Click a folder row to restore it, click its X to permanently remove the entry, choose Clear history then Confirm clear to empty history, or choose Restore all to dismiss the flyout and reopen all saved tabs independently of the Ctrl+Shift+T setting. The flyout follows Windows light/dark app theme and displays the current history limit. The picker dismisses when it loses activation (click outside or switch apps). The picker is an Explorer-owned native tool window, not a permanent Explorer toolbar button. History is stored locally in `%LOCALAPPDATA%\ExplorerTabHistory\history.json`, oldest first. The Windhawk setting **Maximum closed tabs** defaults to 100 (up to 1000). An unreadable or malformed history file is preserved rather than overwritten. Basic persistence and restart behavior were validated by the user in v0.2.0. New restore modes and picker await Windows testing.
+Development version (v0.5.3). Chrome-style undo history now distinguishes closing one tab from closing an entire Explorer window.
+
+- **Ctrl+Shift+T:** restore the most recent closure action. A closed tab opens in the active Explorer window; a closed window opens separately with its saved tabs. Repeat to undo older closures.
+- **Restore all closed tabs:** when enabled, the shortcut restores all saved actions (oldest first). Window groups remain separate.
+- **Ctrl+Shift+Y:** context-aware Explorer tabs picker with two views. **Windows** lists other open windows (excluding the invoking window) and expandable closed window groups; use the Switch window or Restore window buttons for whole-window actions. **Closed tabs** lists every recoverable tab, including children of closed window groups. Restore or remove a single child without consuming the other tabs in its group. Both views share history and support search. Open window children use Switch tab to select the exact existing tab, even when folder names or paths repeat. No new tab is created; if foreground activation or native tab selection fails, the action stops.  Clear history and Restore all affect closed history only. Clicking outside dismisses the picker.
+- **Continue where you left off:** optional, off by default. Save a live session snapshot of open windows and their tabs, and restore it when the next Explorer session starts. Closing windows one at a time leaves the final window as the startup session; earlier windows remain in undo history. An Explorer shell restart attempts to recover the last live snapshot. Ordinary new windows do not trigger session restoration.
+- **Maximum closed tabs:** defaults to 100 (up to 1000), counting tabs within window groups individually.
+- **Allow duplicate tabs:** controls duplicate folder locations in history and restoration.
+
+History is stored locally in `%LOCALAPPDATA%\ExplorerTabHistory\history.json`; the separate live snapshot is `session.json`. Clear history only clears closed actions, not the live session. Existing paths-only history files are readable after upgrading. Window groups are now represented by nested JSON arrays. Settings apply live.
 
 ## Try the mod
 
@@ -14,7 +23,7 @@ Development version (v0.4.5). Press Ctrl+Shift+T in an active Explorer window to
 4. Compile and enable the mod.
 5. Follow the [testing checklist](docs/testing-checklist.md).
 
-Target for testing: Windows 11 24H2 x64. Basic close/reopen worked in v0.1.0 and v0.2.0 passed the user's persistence tests; v0.4.5 needs Windows testing. Current polling can miss very rapid closures; This PC is supported experimentally; other virtual folders are not recoverable yet. Restarting Explorer while tabs are open may record those tabs as closed because the polling mechanism cannot distinguish all shutdown causes. A failed restore may leave an empty new tab; the history entry is retained.
+Target for testing: Windows 11 24H2 x64. v0.5.3 requires local Windhawk compilation and Windows validation, especially new-window creation and session recovery. The mod uses polling plus window-destruction events: very short-lived tabs, simultaneous closures, virtual locations other than This PC, and exact visual tab order or active-tab restoration are not guaranteed. Windows' own folder restoration may affect startup behavior. A failed restore retains unconfirmed entries; it may leave an empty new tab or window. For safety, back up the local history before testing this version if you need to return to an older mod.
 
 ## Development
 

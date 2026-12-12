@@ -95,3 +95,65 @@ The flyout retains the original paths-only JSON file. Closing-time labels are no
 - [ ] v0.4.4: turn Allow duplicate tabs on, close two tabs at the same location, confirm both history entries appear and Restore all opens both (even if the location is already open). Turn it off and verify duplicates in saved history collapse to the newest entry; confirm existing normal tabs are unaffected.
 
 - [ ] v0.4.5: change Maximum closed tabs, Restore all closed tabs, and Allow duplicate tabs in Windhawk, click Save settings, switch to Explorer, and verify each changed behavior without disabling or enabling the mod. Test quickly after Save and after waiting, and verify the picker Restore all action remains independent.
+
+
+## PR 5: grouped window history and session restoration (v0.5.0)
+
+For first validation, keep Continue where you left off and Restore all closed tabs disabled. Allow at least two seconds after opening or closing tabs so the polling thread observes the changes.
+
+- [ ] Compile the updated source. Prior closed history remains visible.
+- [ ] Open two windows, with Downloads/Documents in A and Projects/Videos in B. Close A. From B, Ctrl+Shift+T creates a separate A with both tabs. B stays unchanged.
+- [ ] Close A, then B, waiting after each closure. Launch Explorer and press Ctrl+Shift+T twice. B is restored first, then A.
+- [ ] Close one tab, then a whole window, then one more tab. Undo in reverse closure order.
+- [ ] Picker shows window groups with tab counts and folder names. Search by a child folder, click the group to restore it, or click X to delete the whole group. Clear history must not remove open session data.
+- [ ] Restore all respects window groups and dismisses the picker. Verify the history limit counts folders, not rows.
+- [ ] Test identical folder paths in one window and across two windows with Allow duplicate tabs on and off.
+- [ ] Enable Continue where you left off via Save settings (no re-enable). Close one of two windows, then close the final window. Relaunch Explorer: final window is restored automatically; Ctrl+Shift+T restores the earlier one.
+- [ ] Open another Explorer window while a session is already open. No automatic restoration should occur.
+- [ ] Open two windows with distinct folders, wait for the session snapshot, restart Windows Explorer from Task Manager, then open Explorer and verify both sets of tabs restore separately. Repeat after a normal Windows restart.
+- [ ] Turn Continue where you left off off and close/reopen Explorer. It opens normally and Ctrl+Shift+T still restores closures.
+- [ ] Test a missing location, partial recovery, default This PC startup, and Windows' native folder restoration setting. Unconfirmed locations must remain recoverable through history.
+- [ ] Verify the local JSON files are valid and the closed history remains independent from the open session. Do not share private paths.
+
+Known: very rapid events can escape polling, exact visual order and selected tab are best effort/not restored, and Windows shell-specific behavior must be verified locally. Session restoration uses a short repeat-crash guard.
+
+
+### v0.5.1: context-aware Explorer tabs picker
+
+- [ ] Open two windows with distinct folder tabs. Press Ctrl+Shift+Y in the first window: only the second open window appears in the Other open windows section, with all its observed folder names and a tab count. Previously closed history appears separately below.
+- [ ] Switch to the second window and open the picker: the first window now appears instead. With no other open window, only closed history appears.
+- [ ] Click the open window row (or its arrow): focus shifts to the existing Explorer window without creating, closing or restoring tabs. Test a minimized and maximized window.
+- [ ] Search by a folder name/path in another window and in closed history; matching groups remain visible. Test no matches.
+- [ ] Click X or Delete on a closed history row, including after filtering and scrolling; only that entry is removed. Delete on an open window row and clicks on section headers do nothing.
+- [ ] Restore all and Clear history still act on closed history only. They are disabled when closed history is empty, even when other windows are open.
+- [ ] Test keyboard Up/Down/Home/End, Enter, Escape and click-outside dismissal, light/dark mode, different scaling, and a window with more than four tabs (continuation rows).
+- [ ] Close a window, wait for tracking, and verify its group appears under Recently closed instead of Other open windows. Clicking it creates a separate window.
+- [ ] Confirm the original v0.5.0 restoration/session tests still pass.
+
+Other open windows are enumerated when the picker opens. A partially unavailable virtual location may display as Unknown location; Windows controls the actual foreground activation. 
+
+
+### v0.5.2: Windows and Closed tabs views (design option 2)
+
+- [ ] Compile v0.5.2 and open the picker with two Explorer windows and mixed closed history. Verify the native Explorer icon, This PC icon, two segments and matching outlined Clear history, X and Restore all buttons.
+- [ ] Windows shows other open windows and only closed window groups. Click a group header/chevron to expand or collapse; no tab or window is restored by expansion. Large groups scroll as individual child rows with no repeated continuation header.
+- [ ] Click Switch on an open window to focus it. Its expanded child rows also switch to the existing window (exact tab selection within that window is not implemented).
+- [ ] Expand a closed group with at least three distinct tabs. Click Restore on a child: only that tab opens in the invoking window. Reopen picker; the group count decreases by one and remaining children persist.
+- [ ] Closed tabs lists standalone tab closures and each member of closed windows, with source group context. Restore an individual group child from this view, then switch back to Windows to confirm the group reflects the change.
+- [ ] Remove an individual child via X or Delete, including after filtering and scrolling. Only that occurrence disappears. Verify duplicate names/locations with Allow duplicate tabs enabled and that the group disappears only when its last child is consumed.
+- [ ] Click Restore window to recreate the group with all remaining tabs. X on a parent removes the entire group.
+- [ ] Search both views, switch views while searching, check count and empty states. Keyboard: Enter expands/collapses groups or restores individual tabs; Space on a parent performs its whole-window action, Left/Right collapses/expands, Delete removes a closed row.
+- [ ] Restore all and Clear history still affect global closed history only, independent of active view/search.
+- [ ] Confirm settings, session restoration and Ctrl+Shift+T are unchanged. Test actual native rendering and behavior in light/dark modes on Windows.
+
+Portable model checks covered mixed grouped/single history, child index identity, duplicate occurrences, stale snapshot protection, restore failure retention, disk-write rollback, and Windows/Closed tabs row generation and filtering.
+
+### v0.5.3: exact open-tab switching
+
+- [ ] Open two windows. In the second window, open Downloads and Documents, leaving Documents selected. From the first window, expand the second window in the picker and click Switch tab on Downloads. The second window becomes active with its existing Downloads tab selected, and the picker dismisses. No tab is created or closed.
+- [ ] Repeat by clicking the child row body, including when the target tab is already selected. Test with the target window minimized, and with more than two tabs.
+- [ ] Open duplicate locations and same-named folders in the target window. Confirm each child switches to its own existing tab, not merely the first path or name match.
+- [ ] Click Switch window on the parent: focus moves to that window without changing its selected tab. Clicking the parent header still expands/collapses the group.
+- [ ] Confirm closed history and session recovery remain unchanged.
+
+Nine simulated native selection cases passed. Explorer's actual active-tab identity and shortcut behavior require local Windhawk compilation and Windows testing. The switch is bounded and stops on stale handles, focus loss or no observed selection change.
