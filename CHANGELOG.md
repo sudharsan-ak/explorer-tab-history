@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1 (development)
+
+- Dismiss the history picker when its top-level window loses activation, without changing child-control interactions.
+
 ## 0.3.0 (development)
 
 - Add **Restore all closed tabs** setting, disabled by default. Ctrl+Shift+T restores one tab when disabled, or restores the saved batch oldest-first when enabled.

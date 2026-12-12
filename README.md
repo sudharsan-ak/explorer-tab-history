@@ -4,7 +4,7 @@ A Windhawk mod for Windows 11 File Explorer. The goal is browser-style closed-ta
 
 ## Current status
 
-Development version (v0.3.0). Press Ctrl+Shift+T in an active Explorer window to reopen the last closed filesystem tab. Enable **Restore all closed tabs** in Windhawk settings to reopen the entire stored history with one shortcut (oldest first). A batch stops on an unconfirmed restoration and retains remaining entries. Press Ctrl+Shift+Y to open the searchable Recently closed tabs picker; select a folder and click Open tab or double-click it. The picker is an Explorer-owned native tool window, not a permanent Explorer toolbar button. History is stored locally in `%LOCALAPPDATA%\ExplorerTabHistory\history.json`, oldest first. The Windhawk setting **Maximum closed tabs** defaults to 100 (up to 1000). An unreadable or malformed history file is preserved rather than overwritten. Basic persistence and restart behavior were validated by the user in v0.2.0. New restore modes and picker await Windows testing.
+Development version (v0.3.1). Press Ctrl+Shift+T in an active Explorer window to reopen the last closed filesystem tab. Enable **Restore all closed tabs** in Windhawk settings to reopen the entire stored history with one shortcut (oldest first). A batch stops on an unconfirmed restoration and retains remaining entries. Press Ctrl+Shift+Y to open the searchable Recently closed tabs picker; select a folder and click Open tab or double-click it. The picker dismisses when it loses activation (click outside or switch apps). The picker is an Explorer-owned native tool window, not a permanent Explorer toolbar button. History is stored locally in `%LOCALAPPDATA%\ExplorerTabHistory\history.json`, oldest first. The Windhawk setting **Maximum closed tabs** defaults to 100 (up to 1000). An unreadable or malformed history file is preserved rather than overwritten. Basic persistence and restart behavior were validated by the user in v0.2.0. New restore modes and picker await Windows testing.
 
 ## Try the mod
 
@@ -14,7 +14,7 @@ Development version (v0.3.0). Press Ctrl+Shift+T in an active Explorer window to
 4. Compile and enable the mod.
 5. Follow the [testing checklist](docs/testing-checklist.md).
 
-Target for testing: Windows 11 24H2 x64. Basic close/reopen worked in v0.1.0 and v0.2.0 passed the user's persistence tests; v0.3.0 needs Windows testing. Current polling can miss very rapid closures; virtual folders are not recoverable yet. Restarting Explorer while tabs are open may record those tabs as closed because the polling mechanism cannot distinguish all shutdown causes. A failed restore may leave an empty new tab; the history entry is retained.
+Target for testing: Windows 11 24H2 x64. Basic close/reopen worked in v0.1.0 and v0.2.0 passed the user's persistence tests; v0.3.1 needs Windows testing. Current polling can miss very rapid closures; virtual folders are not recoverable yet. Restarting Explorer while tabs are open may record those tabs as closed because the polling mechanism cannot distinguish all shutdown causes. A failed restore may leave an empty new tab; the history entry is retained.
 
 ## Development
 

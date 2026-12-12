@@ -63,3 +63,5 @@ Known limits: polling may miss very short-lived tabs or confuse forced shutdown 
 - [ ] Verify Ctrl+Shift+T/Y do not intercept other applications.
 
 Batch restoration is asynchronous, one tab after another. Avoid pressing repeated keys during a bulk operation. The native tool window does not yet include a permanent toolbar button, clear history, entry deletion or custom dark-mode styling.
+
+- [ ] v0.3.1: click outside the picker in Explorer or switch applications; it should dismiss without consuming history. Clicking search, list or buttons inside must continue to work.
