@@ -65,3 +65,22 @@ Known limits: polling may miss very short-lived tabs or confuse forced shutdown 
 Batch restoration is asynchronous, one tab after another. Avoid pressing repeated keys during a bulk operation. The native tool window does not yet include a permanent toolbar button, clear history, entry deletion or custom dark-mode styling.
 
 - [ ] v0.3.1: click outside the picker in Explorer or switch applications; it should dismiss without consuming history. Clicking search, list or buttons inside must continue to work.
+
+
+## PR 4: modern history flyout (v0.4.0)
+
+- [ ] Compile v0.4.0 into the same mod; old persistent history is still readable.
+- [ ] Ctrl+Shift+Y shows a compact rounded flyout rather than a titled window.
+- [ ] Verify folder icons, names and paths, search, scroll and count/limit.
+- [ ] Test light and dark Windows app themes; reopen picker after theme changes.
+- [ ] Click a row to restore just that entry; picker closes.
+- [ ] Click X on a specific row; it disappears without opening a tab and remains removed after restarting the mod.
+- [ ] Click Clear history once; verify nothing is removed. Dismiss and reopen to cancel.
+- [ ] Click Clear history then Confirm clear; history is emptied and remains empty on restart.
+- [ ] With Ctrl+Shift+T restore-all setting off, click Restore all. Picker dismisses before the batch and all saved entries restore into the invoking window.
+- [ ] Verify Restore all ignores the current search filter and restores the entire history.
+- [ ] Verify click-outside, Escape, search, Up/Down, Enter and Delete still behave appropriately.
+- [ ] Verify empty state and no-matching-folder state.
+- [ ] Verify ordinary tabs, failed restore retention and multiple windows remain functional.
+
+The flyout retains the original paths-only JSON file. Closing-time labels are not yet persisted. Native scrollbars may follow the operating system's control styling; test appearance locally. A permanent Explorer button is a separate PR.

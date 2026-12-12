@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0 (development)
+
+- Replace the traditional picker with a compact, borderless, rounded light/dark flyout and folder name/path rows.
+- Restore individual tabs with one click or Enter, remove entries with the row X or Delete, and clear the entire history with confirmation.
+- Restore all button dismisses the flyout first and restores the entire saved history, independent of shortcut mode.
+- Show stored count and configured limit; keep search, keyboard navigation and click-outside dismissal.
+- Roll back history deletions if a persistent file update fails; preserve existing JSON format.
+
+Standalone C++ deletion, rollback and folder-name tests passed. Windows visual and runtime validation pending.
+
 ## 0.3.1 (development)
 
 - Dismiss the history picker when its top-level window loses activation, without changing child-control interactions.
