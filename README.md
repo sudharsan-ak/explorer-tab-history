@@ -4,9 +4,9 @@ A Windhawk mod for Windows 11 File Explorer. The goal is browser-style closed-ta
 
 ## Current status
 
-Development baseline (v0.1.0). Press Ctrl+Shift+T in an active Explorer window to reopen the last closed tab. The current behavior is session-only and retains up to 50 entries. Persistent history is planned for the next PR.
+Development version (v0.2.0). Press Ctrl+Shift+T in an active Explorer window to reopen the last closed filesystem tab. History is stored locally in `%LOCALAPPDATA%\ExplorerTabHistory\history.json`, oldest first. The Windhawk setting **Maximum closed tabs** defaults to 100 (up to 1000). An unreadable or malformed history file is preserved rather than overwritten. Persistence and restart behavior await Windows validation.
 
-## Try the baseline
+## Try the mod
 
 1. Open Windhawk and disable the existing File Explorer Reopen Closed Tab mod if installed.
 2. Choose Create a new mod in Windhawk.
@@ -14,7 +14,7 @@ Development baseline (v0.1.0). Press Ctrl+Shift+T in an active Explorer window t
 4. Compile and enable the mod.
 5. Follow the [testing checklist](docs/testing-checklist.md).
 
-Target for initial testing: Windows 11 24H2 x64. Compatibility is not yet verified on this project.
+Target for testing: Windows 11 24H2 x64. Basic close/reopen worked in v0.1.0; v0.2.0 needs Windows testing. Current polling can miss very rapid closures; virtual folders are not recoverable yet. Restarting Explorer while tabs are open may record those tabs as closed because the polling mechanism cannot distinguish all shutdown causes. A failed restore may leave an empty new tab; the history entry is retained.
 
 ## Development
 

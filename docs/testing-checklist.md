@@ -27,3 +27,21 @@ Known upstream limitations: history is memory-only and may clear when all window
 - [ ] Deleted folders, disconnected drives, unavailable network paths.
 - [ ] Corrupt or missing history file handled without crashes.
 - [ ] Limit, duplicate tracking, history clearing, privacy exclusions.
+
+## PR 2: persistence (v0.2.0)
+
+Use ordinary test folders. Ensure the original mod is disabled. Edit the existing custom mod and compile v0.2.0.
+
+1. Open Explorer with at least two tabs, e.g. Downloads and Documents. Wait two seconds.
+2. Close Downloads, wait two seconds, and confirm Ctrl+Shift+T restores it.
+3. Close it again, wait two seconds, close all Explorer windows, wait three seconds, then open Explorer and restore the last closed tab.
+4. Close a known test tab, wait two seconds, then restart Explorer from Task Manager. Open Explorer and use Ctrl+Shift+T. Other tabs present at restart may also be recorded; exact intentional-closure distinction is a future reliability task.
+5. Close another known test tab, wait two seconds, reboot Windows, reopen Explorer, then restore it.
+6. Confirm the JSON file exists at %LOCALAPPDATA%\ExplorerTabHistory\history.json, with escaped Windows paths. Avoid sharing file contents publicly.
+7. Repeat with several tabs closed at least two seconds apart; confirm successful restores consume entries.
+8. Change the history limit in Windhawk settings to 3, close four tabs, and confirm only the newest three closed tabs are recoverable.
+9. Close a tab for a temporary folder, then delete that folder. Attempt restoration; verify the entry remains in the history file. A failed restore may leave a blank tab.
+10. Test two Explorer windows and verify that the reopened tab lands in the active target window.
+11. If there is an issue, share the Windhawk compiler error or symptoms (not private folder paths).
+
+Known limits: polling may miss very short-lived tabs or confuse forced shutdown with closure. Filesystem paths only. A corrupt history file is left untouched; the mod falls back to session history until the file is repaired or moved and the mod restarted.

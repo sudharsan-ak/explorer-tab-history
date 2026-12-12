@@ -1,8 +1,8 @@
 // ==WindhawkMod==
 // @id              explorer-persistent-tab-history
 // @name            Explorer Persistent Tab History
-// @description     Reopens closed Explorer tabs; baseline for persistent history development
-// @version         0.1.0
+// @description     Reopens closed Explorer tabs with persistent local history
+// @version         0.2.0
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak
 // @license         MIT
@@ -14,18 +14,24 @@
 /*
 # Explorer Persistent Tab History
 
-**Development baseline (v0.1.0):** persistent storage is not implemented yet.
+Press Ctrl+Shift+T in an active File Explorer window to reopen the last
+closed filesystem tab. History is saved locally and survives restarting
+Explorer or Windows. The configurable history limit defaults to 100.
 
-Based on File Explorer Reopen Closed Tab v1.0.0 by [Armaninyow](https://github.com/armaninyow), under the MIT license.
+History file: %LOCALAPPDATA%\ExplorerTabHistory\history.json
 
-Press `Ctrl+Shift+T` in any active File Explorer window to reopen the last closed tab — just like in a browser.
-
-- Restored tabs open directly in the existing Explorer window, not as a new window.
-- If no Explorer window is open, nothing happens.
-- Up to 50 tabs are remembered per session.
-- History clears when all Explorer windows are closed.
+Based on File Explorer Reopen Closed Tab by Armaninyow (MIT).
+Disable the original mod before enabling this one.
 */
 // ==/WindhawkModReadme==
+
+// ==WindhawkModSettings==
+/*
+- historyLimit: 100
+  $name: Maximum closed tabs
+  $description: Number of closed tabs retained (1 to 1000).
+*/
+// ==/WindhawkModSettings==
 
 // Original implementation: Armaninyow, File Explorer Reopen Closed Tab v1.0.0.
 // Adapted for Explorer Tab History on 2026-12-12; see LICENSE.
@@ -41,13 +47,15 @@ Press `Ctrl+Shift+T` in any active File Explorer window to reopen the last close
 #include <map>
 #include <algorithm>
 #include <mutex>
+#include <atomic>
+#include <cstdint>
 
 // ---------------------------------------------------------------------------
 // Globals
 // ---------------------------------------------------------------------------
 
 static HANDLE g_hPollThread    = NULL;
-static bool   g_bRunning       = false;
+static std::atomic_bool g_bRunning{false};
 static HHOOK  g_hKeyboardHook  = NULL;
 static HANDLE g_hHookThread    = NULL;
 static DWORD  g_dwHookThreadId = 0;
@@ -59,17 +67,220 @@ static std::mutex g_mutex;
 static std::map<HWND, std::wstring> g_knownTabs;
 
 // Undo stack: back = most recently closed.
-static std::vector<std::wstring> g_closedTabStack;
-
-static const size_t MAX_HISTORY = 50;
+struct HistoryEntry {
+    uint64_t id;
+    std::wstring path;
+};
+static std::vector<HistoryEntry> g_closedTabStack;
+static uint64_t g_nextHistoryId = 1;
+static size_t g_historyLimit = 100;
+static std::wstring g_historyFile;
+static bool g_historyWritable = false;
+static constexpr DWORD MAX_HISTORY_FILE_BYTES = 4 * 1024 * 1024;
 
 // Restore thread — OpenAsTab runs here, not inside the keyboard hook
 static HANDLE g_hRestoreThread    = NULL;
 static DWORD  g_dwRestoreThreadId = 0;
 
-// Foreground event hook — enables/disables polling
+// Foreground event hook — adjusts polling interval
 static HWINEVENTHOOK g_hForegroundHook = NULL;
-static volatile bool g_bExplorerForeground = false;
+static std::atomic_bool g_bExplorerForeground{false};
+
+
+// ---------------------------------------------------------------------------
+// Persistent history. The JSON file is an array of folder paths, oldest first.
+// Non-ASCII UTF-16 code units are escaped, including surrogate pairs, so the
+// file is valid ASCII/UTF-8 JSON without lossy conversion. No folder paths are
+// included in logs. All history mutation and disk I/O use g_mutex.
+// ---------------------------------------------------------------------------
+
+static size_t ReadHistoryLimit() {
+    int value = Wh_GetIntSetting(L"historyLimit");
+    if (value < 1) return 100;
+    if (value > 1000) return 1000;
+    return static_cast<size_t>(value);
+}
+
+static void TrimHistoryLocked() {
+    if (g_closedTabStack.size() > g_historyLimit) {
+        g_closedTabStack.erase(g_closedTabStack.begin(),
+            g_closedTabStack.begin() + (g_closedTabStack.size() - g_historyLimit));
+    }
+}
+
+static std::string HistoryJsonLocked() {
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string out = "[\n";
+    for (size_t i = 0; i < g_closedTabStack.size(); ++i) {
+        if (i) out += ",\n";
+        out += "  \"";
+        for (wchar_t c : g_closedTabStack[i].path) {
+            if (c == L'\\' || c == L'"') {
+                out += '\\';
+                out += static_cast<char>(c);
+            } else if (c >= 32 && c <= 126) {
+                out += static_cast<char>(c);
+            } else {
+                unsigned u = static_cast<unsigned>(c);
+                out += "\\u";
+                for (int shift = 12; shift >= 0; shift -= 4)
+                    out += hex[(u >> shift) & 15];
+            }
+        }
+        out += '"';
+    }
+    out += "\n]\n";
+    return out;
+}
+
+static bool ParseHistoryJson(const std::string& text,
+                             std::vector<std::wstring>& paths) {
+    size_t i = 0;
+    auto space = [&]() {
+        while (i < text.size() && (text[i] == ' ' || text[i] == '\t' ||
+               text[i] == '\r' || text[i] == '\n')) ++i;
+    };
+    auto take = [&](char c) {
+        space();
+        if (i >= text.size() || text[i] != c) return false;
+        ++i;
+        return true;
+    };
+    if (!take('[')) return false;
+    if (take(']')) { space(); return i == text.size(); }
+    do {
+        if (!take('"')) return false;
+        std::wstring path;
+        bool closed = false;
+        while (i < text.size()) {
+            unsigned char c = static_cast<unsigned char>(text[i++]);
+            if (c == '"') { closed = true; break; }
+            if (c == '\\') {
+                if (i >= text.size()) return false;
+                char escaped = text[i++];
+                switch (escaped) {
+                    case '"': path += L'"'; break;
+                    case '\\': path += L'\\'; break;
+                    case '/': path += L'/'; break;
+                    case 'b': path += L'\b'; break;
+                    case 'f': path += L'\f'; break;
+                    case 'n': path += L'\n'; break;
+                    case 'r': path += L'\r'; break;
+                    case 't': path += L'\t'; break;
+                    case 'u': {
+                        if (text.size() - i < 4) return false;
+                        unsigned value = 0;
+                        for (int j = 0; j < 4; ++j) {
+                            char digit = text[i++];
+                            int n = digit >= '0' && digit <= '9' ? digit - '0' :
+                                    digit >= 'a' && digit <= 'f' ? digit - 'a' + 10 :
+                                    digit >= 'A' && digit <= 'F' ? digit - 'A' + 10 : -1;
+                            if (n < 0) return false;
+                            value = (value << 4) | static_cast<unsigned>(n);
+                        }
+                        if (value == 0) return false;
+                        path += static_cast<wchar_t>(value);
+                        break;
+                    }
+                    default: return false;
+                }
+            } else {
+                if (c < 32 || c > 126) return false;
+                path += static_cast<wchar_t>(c);
+            }
+            if (path.size() > 32767) return false;
+        }
+        if (!closed || path.empty()) return false;
+        paths.push_back(std::move(path));
+        if (paths.size() > 1000) return false;
+        space();
+        if (take(']')) { space(); return i == text.size(); }
+    } while (take(','));
+    return false;
+}
+
+static bool SaveHistoryLocked() {
+    if (!g_historyWritable) return false;
+    const std::string data = HistoryJsonLocked();
+    if (data.size() > MAX_HISTORY_FILE_BYTES) return false;
+    const std::wstring temp = g_historyFile + L".tmp";
+    HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr,
+                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        Wh_Log(L"History: could not create temporary file (%lu)", GetLastError());
+        return false;
+    }
+    DWORD written = 0;
+    bool ok = WriteFile(file, data.data(), static_cast<DWORD>(data.size()),
+                        &written, nullptr) && written == data.size() &&
+              FlushFileBuffers(file);
+    CloseHandle(file);
+    if (ok) {
+        ok = MoveFileExW(temp.c_str(), g_historyFile.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    }
+    if (!ok) {
+        Wh_Log(L"History: atomic save failed; keeping previous file.");
+        DeleteFileW(temp.c_str());
+    }
+    return ok;
+}
+
+static void LoadHistoryLocked() {
+    g_historyLimit = ReadHistoryLimit();
+    PWSTR local = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local)) ||
+        !local) {
+        CoTaskMemFree(local);
+        Wh_Log(L"History: LocalAppData unavailable; using session history.");
+        return;
+    }
+    std::wstring dir = std::wstring(local) + L"\\ExplorerTabHistory";
+    CoTaskMemFree(local);
+    if (!CreateDirectoryW(dir.c_str(), nullptr) &&
+        GetLastError() != ERROR_ALREADY_EXISTS) {
+        Wh_Log(L"History: could not create directory; using session history.");
+        return;
+    }
+    g_historyFile = dir + L"\\history.json";
+    HANDLE file = CreateFileW(g_historyFile.c_str(), GENERIC_READ,
+                             FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        if (GetLastError() == ERROR_FILE_NOT_FOUND) {
+            g_historyWritable = true;
+        } else {
+            Wh_Log(L"History: could not read existing file; leaving it untouched.");
+        }
+        return;
+    }
+    LARGE_INTEGER size{};
+    bool ok = GetFileSizeEx(file, &size) && size.QuadPart > 0 &&
+              size.QuadPart <= MAX_HISTORY_FILE_BYTES;
+    std::string data;
+    if (ok) {
+        data.resize(static_cast<size_t>(size.QuadPart));
+        DWORD read = 0;
+        ok = ReadFile(file, data.data(), static_cast<DWORD>(data.size()),
+                      &read, nullptr) && read == data.size();
+    }
+    CloseHandle(file);
+    std::vector<std::wstring> paths;
+    if (!ok || !ParseHistoryJson(data, paths)) {
+        // Preserve the unreadable file for manual recovery rather than silently
+        // replacing it with an empty history.
+        Wh_Log(L"History: invalid file; keeping it untouched, using session history.");
+        return;
+    }
+    for (auto& path : paths) {
+        g_closedTabStack.push_back({g_nextHistoryId++, std::move(path)});
+    }
+    g_historyWritable = true;
+    size_t previousSize = g_closedTabStack.size();
+    TrimHistoryLocked();
+    if (previousSize != g_closedTabStack.size()) SaveHistoryLocked();
+    Wh_Log(L"History: loaded %u entries.", static_cast<unsigned>(g_closedTabStack.size()));
+}
 
 // ---------------------------------------------------------------------------
 // COM helper — enumerate all open Explorer tabs.
@@ -81,7 +292,8 @@ struct TabInfo {
     std::wstring path;
 };
 
-static std::vector<TabInfo> GetCurrentTabs() {
+static std::vector<TabInfo> GetCurrentTabs(bool* valid = nullptr) {
+    if (valid) *valid = false;
     std::vector<TabInfo> tabs;
 
     IShellWindows* pSW = nullptr;
@@ -91,7 +303,11 @@ static std::vector<TabInfo> GetCurrentTabs() {
     }
 
     long count = 0;
-    pSW->get_Count(&count);
+    if (FAILED(pSW->get_Count(&count))) {
+        pSW->Release();
+        return tabs;
+    }
+    if (valid) *valid = true;
 
     for (long i = 0; i < count; i++) {
         VARIANT v;
@@ -100,7 +316,10 @@ static std::vector<TabInfo> GetCurrentTabs() {
         v.lVal = i;
 
         IDispatch* pDisp = nullptr;
-        if (FAILED(pSW->Item(v, &pDisp)) || !pDisp) continue;
+        if (FAILED(pSW->Item(v, &pDisp)) || !pDisp) {
+            if (valid) *valid = false;
+            continue;
+        }
 
         IServiceProvider* pSP = nullptr;
         if (SUCCEEDED(pDisp->QueryInterface(IID_PPV_ARGS(&pSP)))) {
@@ -114,6 +333,7 @@ static std::vector<TabInfo> GetCurrentTabs() {
                 pSB->GetWindow(&hwnd);
 
                 if (hwnd) {
+                    std::wstring folderPath;
                     IShellView* pSV = nullptr;
                     if (SUCCEEDED(pSB->QueryActiveShellView(&pSV))) {
                         IFolderView* pFV = nullptr;
@@ -124,7 +344,7 @@ static std::vector<TabInfo> GetCurrentTabs() {
                                 if (SUCCEEDED(pPF2->GetCurFolder(&pidl))) {
                                     wchar_t path[MAX_PATH] = {};
                                     if (SHGetPathFromIDListW(pidl, path)) {
-                                        tabs.push_back({ hwnd, path });
+                                        folderPath = path;
                                     }
                                     CoTaskMemFree(pidl);
                                 }
@@ -134,6 +354,7 @@ static std::vector<TabInfo> GetCurrentTabs() {
                         }
                         pSV->Release();
                     }
+                    tabs.push_back({hwnd, std::move(folderPath)});
                 }
                 pSB->Release();
             }
@@ -174,71 +395,102 @@ static HWND GetPrimaryExplorerHwnd() {
 // ---------------------------------------------------------------------------
 
 static bool OpenAsTab(HWND hwndExplorer, const std::wstring& path) {
-    // The message must go to ShellTabWindowClass1 (the tab strip child control),
-    // not the top-level CabinetWClass window — this is what makes the new tab
-    // appear in IShellWindows. Sending to the top-level opens a Home tab that
-    // is invisible to IShellWindows.
     HWND hwndTabStrip = FindWindowExW(hwndExplorer, nullptr,
                                       L"ShellTabWindowClass", nullptr);
-    if (!hwndTabStrip) {
-        return false;
-    }
+    if (!hwndTabStrip) return false;
 
-    // Get count before opening the new tab
+    bool valid = false;
+    auto before = GetCurrentTabs(&valid);
+    if (!valid) return false;
+    auto existed = [&](HWND hwnd) {
+        return std::any_of(before.begin(), before.end(),
+                           [&](const TabInfo& t) { return t.hwnd == hwnd; });
+    };
+
+    DWORD_PTR result = 0;
+    if (!SendMessageTimeoutW(hwndTabStrip, WM_COMMAND, 0xA21B, 0,
+                              SMTO_ABORTIFHUNG, 1000, &result)) return false;
+
+    HWND newTab = nullptr;
+    ULONGLONG deadline = GetTickCount64() + 3000;
+    while (g_bRunning && GetTickCount64() < deadline && !newTab) {
+        auto after = GetCurrentTabs(&valid);
+        if (valid) {
+            for (const auto& t : after) {
+                if (!existed(t.hwnd) && GetAncestor(t.hwnd, GA_ROOT) == hwndExplorer) {
+                    if (newTab && newTab != t.hwnd) return false;
+                    newTab = t.hwnd;
+                }
+            }
+        }
+        if (!newTab) Sleep(50);
+    }
+    if (!newTab) return false;
+
     IShellWindows* pSW = nullptr;
     if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr,
-                                CLSCTX_ALL, IID_PPV_ARGS(&pSW)))) {
-        return false;
-    }
+                                CLSCTX_ALL, IID_PPV_ARGS(&pSW)))) return false;
 
-    long countBefore = 0;
-    pSW->get_Count(&countBefore);
+    bool requested = false;
+    long count = 0;
+    if (SUCCEEDED(pSW->get_Count(&count))) {
+        for (long i = 0; i < count && !requested; ++i) {
+            VARIANT index;
+            VariantInit(&index);
+            index.vt = VT_I4;
+            index.lVal = i;
+            IDispatch* disp = nullptr;
+            if (FAILED(pSW->Item(index, &disp)) || !disp) continue;
 
-    // Send new-tab command to ShellTabWindowClass — this registers in IShellWindows
-    SendMessageW(hwndTabStrip, 0x0111, 0xA21B, 0);
+            IServiceProvider* provider = nullptr;
+            IShellBrowser* browser = nullptr;
+            HWND hwnd = nullptr;
+            if (SUCCEEDED(disp->QueryInterface(IID_PPV_ARGS(&provider)))) {
+                if (SUCCEEDED(provider->QueryService(SID_STopLevelBrowser,
+                                                     IID_PPV_ARGS(&browser)))) {
+                    browser->GetWindow(&hwnd);
+                    browser->Release();
+                }
+                provider->Release();
+            }
 
-    // Wait for the new tab to appear in IShellWindows (up to 3s)
-    const DWORD deadline = GetTickCount() + 3000;
-    long countAfter = countBefore;
-    while (countAfter <= countBefore && GetTickCount() < deadline) {
-        Sleep(50);
-        pSW->get_Count(&countAfter);
-    }
-
-    if (countAfter <= countBefore) {
-        pSW->Release();
-        return false;
-    }
-
-    // The new tab is at index countBefore (0-based)
-    VARIANT vIdx;
-    VariantInit(&vIdx);
-    vIdx.vt   = VT_I4;
-    vIdx.lVal = countBefore;
-
-    bool ok = false;
-    IDispatch* pDisp = nullptr;
-    if (SUCCEEDED(pSW->Item(vIdx, &pDisp)) && pDisp) {
-        IWebBrowser2* pWB2 = nullptr;
-        if (SUCCEEDED(pDisp->QueryInterface(IID_PPV_ARGS(&pWB2)))) {
-            VARIANT vPath;
-            VariantInit(&vPath);
-            vPath.vt      = VT_BSTR;
-            vPath.bstrVal = SysAllocString(path.c_str());
-            VARIANT vEmpty;
-            VariantInit(&vEmpty);
-
-            HRESULT hr = pWB2->Navigate2(&vPath, &vEmpty, &vEmpty, &vEmpty, &vEmpty);
-            ok = SUCCEEDED(hr);
-
-            SysFreeString(vPath.bstrVal);
-            pWB2->Release();
+            if (hwnd == newTab && GetAncestor(hwnd, GA_ROOT) == hwndExplorer) {
+                IWebBrowser2* wb = nullptr;
+                if (SUCCEEDED(disp->QueryInterface(IID_PPV_ARGS(&wb)))) {
+                    VARIANT destination, empty;
+                    VariantInit(&destination);
+                    VariantInit(&empty);
+                    destination.vt = VT_BSTR;
+                    destination.bstrVal = SysAllocString(path.c_str());
+                    if (destination.bstrVal) {
+                        requested = SUCCEEDED(wb->Navigate2(
+                            &destination, &empty, &empty, &empty, &empty));
+                    }
+                    VariantClear(&destination);
+                    wb->Release();
+                }
+            }
+            disp->Release();
         }
-        pDisp->Release();
     }
-
     pSW->Release();
-    return ok;
+    if (!requested) return false;
+
+    // Navigate2 is asynchronous. Only consume an undo entry if its intended
+    // tab actually reaches the original filesystem location.
+    deadline = GetTickCount64() + 4000;
+    while (g_bRunning && GetTickCount64() < deadline) {
+        auto after = GetCurrentTabs(&valid);
+        if (valid) {
+            for (const auto& t : after) {
+                if (t.hwnd == newTab &&
+                    CompareStringOrdinal(t.path.c_str(), -1, path.c_str(), -1,
+                                         TRUE) == CSTR_EQUAL) return true;
+            }
+        }
+        Sleep(75);
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -247,26 +499,27 @@ static bool OpenAsTab(HWND hwndExplorer, const std::wstring& path) {
 // ---------------------------------------------------------------------------
 
 static void ReopenLastClosedTab() {
-    std::wstring path;
+    HistoryEntry entry;
     {
         std::lock_guard<std::mutex> lk(g_mutex);
-
-        if (g_closedTabStack.empty()) {
-            return;
-        }
-        path = g_closedTabStack.back();
-        g_closedTabStack.pop_back();
+        if (g_closedTabStack.empty()) return;
+        entry = g_closedTabStack.back();
     }
 
     HWND hwndTarget = GetPrimaryExplorerHwnd();
-    if (!hwndTarget) {
-        // No Explorer window open — do nothing, push the path back
-        std::lock_guard<std::mutex> lk(g_mutex);
-        g_closedTabStack.push_back(path);
+    if (!hwndTarget || !OpenAsTab(hwndTarget, entry.path)) {
+        Wh_Log(L"History: restore not confirmed; entry retained.");
         return;
     }
-
-    bool ok = OpenAsTab(hwndTarget, path);
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        auto it = std::find_if(g_closedTabStack.begin(), g_closedTabStack.end(),
+            [&](const HistoryEntry& item) { return item.id == entry.id; });
+        if (it != g_closedTabStack.end()) {
+            g_closedTabStack.erase(it);
+            SaveHistoryLocked();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -383,7 +636,7 @@ static DWORD WINAPI HookThread(LPVOID) {
 // ---------------------------------------------------------------------------
 
 // Foreground event callback — sets g_bExplorerForeground so the poll
-// thread only runs when Explorer is the active window.
+// thread can use a slower interval while Explorer is in the background.
 static void CALLBACK ForegroundEventProc(HWINEVENTHOOK, DWORD,
                                          HWND hwnd, LONG, LONG,
                                          DWORD, DWORD) {
@@ -403,69 +656,41 @@ static DWORD WINAPI PollThread(LPVOID) {
         return 1;
     }
 
-    // Seed initial state. Retry for up to 30s in case the tool process
-    // launched before Explorer's shell windows were ready.
-    {
-        const DWORD deadline = GetTickCount() + 30000;
-        while (g_bRunning && GetTickCount() < deadline) {
-            auto seed = GetCurrentTabs();
-            if (!seed.empty()) {
-                std::lock_guard<std::mutex> lk(g_mutex);
-                for (const auto& t : seed) {
-                    g_knownTabs[t.hwnd] = t.path;
-                }
-                break;
-            }
-            Sleep(1000);
-        }
-    }
-
+    bool seeded = false;
     while (g_bRunning) {
-        // Only poll when Explorer is in the foreground — saves CPU otherwise
-        if (!g_bExplorerForeground) {
-            Sleep(150);
-            continue;
-        }
-        Sleep(750);
+        // Slower scans in the background still detect closing the final window,
+        // which immediately moves focus away from Explorer.
+        bool valid = false;
+        auto currentVec = GetCurrentTabs(&valid);
+        if (valid) {
+            std::map<HWND, std::wstring> currentMap;
+            for (const auto& t : currentVec) currentMap[t.hwnd] = t.path;
 
-        auto currentVec = GetCurrentTabs();
-
-        std::map<HWND, std::wstring> currentMap;
-        for (const auto& t : currentVec) {
-            currentMap[t.hwnd] = t.path;
-        }
-
-        std::lock_guard<std::mutex> lk(g_mutex);
-
-        // Detect closed tabs
-        std::vector<std::wstring> closedPaths;
-        for (const auto& kv : g_knownTabs) {
-            if (currentMap.find(kv.first) == currentMap.end()) {
-                closedPaths.push_back(kv.second);
+            std::lock_guard<std::mutex> lk(g_mutex);
+            bool changed = false;
+            if (seeded) {
+                for (const auto& kv : g_knownTabs) {
+                    if (currentMap.find(kv.first) != currentMap.end()) continue;
+                    // A transient COM failure or view transition is not a closure.
+                    // Keep tracking the HWND until it is really gone.
+                    if (IsWindow(kv.first)) {
+                        currentMap.emplace(kv);
+                        continue;
+                    }
+                    if (!kv.second.empty()) {
+                        g_closedTabStack.push_back({g_nextHistoryId++, kv.second});
+                        changed = true;
+                    }
+                }
+            }
+            g_knownTabs = std::move(currentMap);
+            seeded = true;
+            if (changed) {
+                TrimHistoryLocked();
+                SaveHistoryLocked();
             }
         }
-        for (const auto& p : closedPaths) {
-            g_closedTabStack.push_back(p);
-            if (g_closedTabStack.size() > MAX_HISTORY) {
-                g_closedTabStack.erase(g_closedTabStack.begin());
-            }
-        }
-        if (!closedPaths.empty()) {
-        }
-
-        // Detect navigations (log only, no stack effect)
-        for (const auto& kv : currentMap) {
-            auto it = g_knownTabs.find(kv.first);
-            if (it != g_knownTabs.end() && it->second != kv.second) {
-            }
-        }
-
-        // All windows closed → new session, clear stack
-        if (currentMap.empty() && !g_knownTabs.empty()) {
-            g_closedTabStack.clear();
-        }
-
-        g_knownTabs = currentMap;
+        Sleep(g_bExplorerForeground ? 750 : 1500);
     }
 
     CoUninitialize();
@@ -477,8 +702,9 @@ static DWORD WINAPI PollThread(LPVOID) {
 // ---------------------------------------------------------------------------
 
 BOOL WhTool_ModInit() {
-    Wh_Log(L"Explorer Reopen Closed Tab: initialized.");
+    Wh_Log(L"Explorer Persistent Tab History: initialized.");
 
+    { std::lock_guard<std::mutex> lk(g_mutex); LoadHistoryLocked(); }
     g_bRunning = true;
 
     g_hRestoreThread = CreateThread(nullptr, 0, RestoreThread, nullptr, 0,
@@ -679,9 +905,12 @@ void Wh_ModAfterInit() {
 }
 
 void Wh_ModSettingsChanged() {
-    if (g_isToolModProcessLauncher) {
-        return;
-    }
+    if (g_isToolModProcessLauncher) return;
+    std::lock_guard<std::mutex> lk(g_mutex);
+    g_historyLimit = ReadHistoryLimit();
+    size_t before = g_closedTabStack.size();
+    TrimHistoryLocked();
+    if (before != g_closedTabStack.size()) SaveHistoryLocked();
 }
 
 void Wh_ModUninit() {
