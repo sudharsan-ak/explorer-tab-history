@@ -65,3 +65,33 @@ Known limits: polling may miss very short-lived tabs or confuse forced shutdown 
 Batch restoration is asynchronous, one tab after another. Avoid pressing repeated keys during a bulk operation. The native tool window does not yet include a permanent toolbar button, clear history, entry deletion or custom dark-mode styling.
 
 - [ ] v0.3.1: click outside the picker in Explorer or switch applications; it should dismiss without consuming history. Clicking search, list or buttons inside must continue to work.
+
+
+## PR 4: modern history flyout (v0.4.0)
+
+- [ ] Compile v0.4.0 into the same mod; old persistent history is still readable.
+- [ ] Ctrl+Shift+Y shows a compact rounded flyout rather than a titled window.
+- [ ] Verify folder icons, names and paths, search, scroll and count/limit.
+- [ ] Test light and dark Windows app themes; reopen picker after theme changes.
+- [ ] Click a row to restore just that entry; picker closes.
+- [ ] Click X on a specific row; it disappears without opening a tab and remains removed after restarting the mod.
+- [ ] Click Clear history once; verify nothing is removed. Dismiss and reopen to cancel.
+- [ ] Click Clear history then Confirm clear; history is emptied and remains empty on restart.
+- [ ] With Ctrl+Shift+T restore-all setting off, click Restore all. Picker dismisses before the batch and all saved entries restore into the invoking window.
+- [ ] Verify Restore all ignores the current search filter and restores the entire history.
+- [ ] Verify click-outside, Escape, search, Up/Down, Enter and Delete still behave appropriately.
+- [ ] Verify empty state and no-matching-folder state.
+- [ ] Verify ordinary tabs, failed restore retention and multiple windows remain functional.
+
+The flyout retains the original paths-only JSON file. Closing-time labels are not yet persisted. Native scrollbars may follow the operating system's control styling; test appearance locally. A permanent Explorer button is a separate PR.
+
+- [ ] v0.4.1: with two or more entries and the first selected, click X on the second row. Only that second entry is removed and count decreases immediately. Repeat after scrolling and filtering; click a row body to restore exactly that folder.
+
+- [ ] v0.4.2: one history entry uses a smaller flyout; removing entries shrinks it without clipping the footer. Test six or more entries and scroll.
+- [ ] v0.4.2: open This PC as a tab, keep another Explorer tab open, wait for tracking, close This PC, and confirm it appears by name in the picker and can be reopened. Test when default new-tab location is This PC and when it is a different folder. Other virtual Shell locations are not supported by this change.
+
+- [ ] v0.4.3: close This PC repeatedly and close the same filesystem folder multiple times; verify each location appears once, newest closure first. Existing duplicates disappear on upgrade. Restore all creates at most one tab for each location, and skips tabs already open in the invoking window. Verify different drives with identical folder names remain separate. Close a newly restored real folder and confirm it records normally; transient This PC placeholders must not create history.
+
+- [ ] v0.4.4: turn Allow duplicate tabs on, close two tabs at the same location, confirm both history entries appear and Restore all opens both (even if the location is already open). Turn it off and verify duplicates in saved history collapse to the newest entry; confirm existing normal tabs are unaffected.
+
+- [ ] v0.4.5: change Maximum closed tabs, Restore all closed tabs, and Allow duplicate tabs in Windhawk, click Save settings, switch to Explorer, and verify each changed behavior without disabling or enabling the mod. Test quickly after Save and after waiting, and verify the picker Restore all action remains independent.
