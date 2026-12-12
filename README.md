@@ -4,11 +4,11 @@ A Windhawk mod for Windows 11 File Explorer. The goal is browser-style closed-ta
 
 ## Current status
 
-Development version (v0.5.0). Chrome-style undo history now distinguishes closing one tab from closing an entire Explorer window.
+Development version (v0.5.1). Chrome-style undo history now distinguishes closing one tab from closing an entire Explorer window.
 
 - **Ctrl+Shift+T:** restore the most recent closure action. A closed tab opens in the active Explorer window; a closed window opens separately with its saved tabs. Repeat to undo older closures.
 - **Restore all closed tabs:** when enabled, the shortcut restores all saved actions (oldest first). Window groups remain separate.
-- **Ctrl+Shift+Y:** compact searchable history picker with individual tab and grouped window rows, remove, confirmed clear, and Restore all. Clicking outside closes the picker.
+- **Ctrl+Shift+Y:** context-aware Explorer tabs picker. Other open windows (excluding the invoking window) appear first, with their folder names and tab counts; clicking one switches to that existing window. Global recently closed tabs and window groups appear below. Search covers both sections. Remove, confirmed clear and Restore all act only on closed history. Clicking outside closes the picker.
 - **Continue where you left off:** optional, off by default. Save a live session snapshot of open windows and their tabs, and restore it when the next Explorer session starts. Closing windows one at a time leaves the final window as the startup session; earlier windows remain in undo history. An Explorer shell restart attempts to recover the last live snapshot. Ordinary new windows do not trigger session restoration.
 - **Maximum closed tabs:** defaults to 100 (up to 1000), counting tabs within window groups individually.
 - **Allow duplicate tabs:** controls duplicate folder locations in history and restoration.
@@ -23,7 +23,7 @@ History is stored locally in `%LOCALAPPDATA%\ExplorerTabHistory\history.json`; t
 4. Compile and enable the mod.
 5. Follow the [testing checklist](docs/testing-checklist.md).
 
-Target for testing: Windows 11 24H2 x64. v0.5.0 requires local Windhawk compilation and Windows validation, especially new-window creation and session recovery. The mod uses polling plus window-destruction events: very short-lived tabs, simultaneous closures, virtual locations other than This PC, and exact visual tab order or active-tab restoration are not guaranteed. Windows' own folder restoration may affect startup behavior. A failed restore retains unconfirmed entries; it may leave an empty new tab or window. For safety, back up the local history before testing this version if you need to return to an older mod.
+Target for testing: Windows 11 24H2 x64. v0.5.1 requires local Windhawk compilation and Windows validation, especially new-window creation and session recovery. The mod uses polling plus window-destruction events: very short-lived tabs, simultaneous closures, virtual locations other than This PC, and exact visual tab order or active-tab restoration are not guaranteed. Windows' own folder restoration may affect startup behavior. A failed restore retains unconfirmed entries; it may leave an empty new tab or window. For safety, back up the local history before testing this version if you need to return to an older mod.
 
 ## Development
 
