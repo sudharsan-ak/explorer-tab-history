@@ -45,3 +45,21 @@ Use ordinary test folders. Ensure the original mod is disabled. Edit the existin
 11. If there is an issue, share the Windhawk compiler error or symptoms (not private folder paths).
 
 Known limits: polling may miss very short-lived tabs or confuse forced shutdown with closure. Filesystem paths only. A corrupt history file is left untouched; the mod falls back to session history until the file is repaired or moved and the mod restarted.
+
+
+## PR 3: restore modes and recently closed tabs (v0.3.0)
+
+- [ ] Compile the updated source in the same Windhawk custom mod.
+- [ ] Verify existing persistent history remains available after upgrade.
+- [ ] With **Restore all closed tabs** disabled, close three test folders with two-second intervals; Ctrl+Shift+T restores one at a time, newest first.
+- [ ] With **Restore all closed tabs** enabled, close three test folders with two-second intervals; one press restores them all, oldest first, in the active Explorer window.
+- [ ] With a previously closed history entry whose folder is missing, confirm bulk restoration stops when navigation cannot be confirmed and preserves failed and remaining entries.
+- [ ] Ctrl+Shift+Y opens the Recently closed tabs picker in the active Explorer window.
+- [ ] Search by a folder or path substring and confirm list filtering, selection, Open tab, double-click, Close, and Escape behavior.
+- [ ] With bulk mode enabled, select an individual older entry from the picker and confirm only that entry is restored.
+- [ ] Open the picker with no history entries; confirm it displays an empty list and Open tab is disabled.
+- [ ] Verify multi-window targeting and normal Explorer behavior.
+- [ ] Toggle restore mode back and forth, including after restart.
+- [ ] Verify Ctrl+Shift+T/Y do not intercept other applications.
+
+Batch restoration is asynchronous, one tab after another. Avoid pressing repeated keys during a bulk operation. The native tool window does not yet include a permanent toolbar button, clear history, entry deletion or custom dark-mode styling.

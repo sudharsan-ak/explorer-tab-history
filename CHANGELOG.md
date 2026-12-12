@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0 (development)
+
+- Add **Restore all closed tabs** setting, disabled by default. Ctrl+Shift+T restores one tab when disabled, or restores the saved batch oldest-first when enabled.
+- Add Ctrl+Shift+Y recently closed tabs picker with search, scrollable full paths, and individual restoration independent of the bulk setting.
+- Capture the target Explorer window at shortcut time and prevent overlapping bulk requests.
+- Preserve failed and not-yet-restored history entries if a batch cannot continue.
+
+Standalone C++ restore-order and failure-handling tests passed. Native Windows picker and Windhawk compilation require user validation.
+
 ## 0.2.0 (development)
 
 - Save and load closed-tab history in a local JSON file with atomic replacement.
