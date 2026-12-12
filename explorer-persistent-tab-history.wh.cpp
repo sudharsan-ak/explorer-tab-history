@@ -2,7 +2,7 @@
 // @id              explorer-persistent-tab-history
 // @name            Explorer Persistent Tab History
 // @description     Persistent closed-tab history, restore modes and a searchable history picker
-// @version         0.3.0
+// @version         0.3.1
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak
 // @license         MIT
@@ -719,6 +719,15 @@ static LRESULT CALLBACK PickerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (LOWORD(wParam) == IDCANCEL) {
                 DestroyWindow(hwnd);
                 return 0;
+            }
+            break;
+        case WM_ACTIVATE:
+            // Child controls don't deactivate the top-level picker. Dismiss
+            // only when the picker itself loses activation to another window.
+            if (LOWORD(wParam) == WA_INACTIVE &&
+                g_pickerWindow == hwnd && IsWindowVisible(hwnd)) {
+                // Defer destruction until the activation transition finishes.
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
             }
             break;
         case WM_CLOSE:
