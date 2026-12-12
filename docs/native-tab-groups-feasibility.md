@@ -40,3 +40,10 @@ Acceptance: button clicks reliably, consumes no extra vertical row, survives res
 5. Run a four-setting matrix: Continue where you left off on/off × Enable tab groups on/off. When both on preserve open group shape and collapse state. Closed saved groups stay closed. With grouping off, no group UI, normal session/history behavior, no group code changing UI. Re-enable reconstructs valid associations without opening duplicates.
 
 No production source or settings change is included at this gate. Do not merge or call the proof complete until Windows evidence is available.
+
+## Manual observations (2026-12-12)
+
+- UWPSpy attached to an actual Explorer WinUI 3 UI thread. The visual tree contains `FileExplorerExtensions.FileExplorerTabControl`, `TabView`, `TabListView`, and native `TabViewItem` siblings.
+- An inactive Assignments tab accepted `Visibility=Collapsed`. The visible strip changed from four tabs to three, with no blank gap. Removing the override returned Assignments to its original second position. Folder/navigation history, keyboard traversal and history/session tracking still need explicit verification.
+- The actual TabView exposes an initially unset `TabStripHeader`. A temporary native WinUI button and then a DropDownButton with MenuFlyout displayed before the tabs in the same row. Clicking it opened the expected four placeholder menu items. No production handlers or data model were attached.
+- These tests establish manual visibility and header insertion feasibility on the tested machine, not production hook reliability or inline per-group header placement. Windows build and Windhawk version still need recording.
