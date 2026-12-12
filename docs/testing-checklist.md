@@ -147,3 +147,13 @@ Other open windows are enumerated when the picker opens. A partially unavailable
 - [ ] Confirm settings, session restoration and Ctrl+Shift+T are unchanged. Test actual native rendering and behavior in light/dark modes on Windows.
 
 Portable model checks covered mixed grouped/single history, child index identity, duplicate occurrences, stale snapshot protection, restore failure retention, disk-write rollback, and Windows/Closed tabs row generation and filtering.
+
+### v0.5.3: exact open-tab switching
+
+- [ ] Open two windows. In the second window, open Downloads and Documents, leaving Documents selected. From the first window, expand the second window in the picker and click Switch tab on Downloads. The second window becomes active with its existing Downloads tab selected, and the picker dismisses. No tab is created or closed.
+- [ ] Repeat by clicking the child row body, including when the target tab is already selected. Test with the target window minimized, and with more than two tabs.
+- [ ] Open duplicate locations and same-named folders in the target window. Confirm each child switches to its own existing tab, not merely the first path or name match.
+- [ ] Click Switch window on the parent: focus moves to that window without changing its selected tab. Clicking the parent header still expands/collapses the group.
+- [ ] Confirm closed history and session recovery remain unchanged.
+
+Nine simulated native selection cases passed. Explorer's actual active-tab identity and shortcut behavior require local Windhawk compilation and Windows testing. The switch is bounded and stops on stale handles, focus loss or no observed selection change.
