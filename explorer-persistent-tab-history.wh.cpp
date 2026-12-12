@@ -2,7 +2,7 @@
 // @id              explorer-persistent-tab-history
 // @name            Explorer Persistent Tab History
 // @description     Persistent tab and window history with optional session restoration
-// @version         0.5.2
+// @version         0.5.3
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak
 // @license         MIT
@@ -924,11 +924,13 @@ struct PickerRow {
     bool expanded=false;
     bool indented=false;
     std::wstring path;
+    HWND tab=nullptr;
 };
 struct PickerOpenWindow {
     HWND root;
     DWORD process;
     Paths paths;
+    std::vector<HWND> tabHandles;
 };
 static std::vector<PickerRow> g_pickerRows;
 static std::vector<PickerOpenWindow> g_pickerOpenWindows;
@@ -1084,8 +1086,11 @@ static std::vector<PickerOpenWindow> CollectOtherWindows(HWND invoking) {
             !IsWindow(tab.hwnd) || GetAncestor(tab.hwnd,GA_ROOT)!=tab.root ||
             !seenTabs.insert(tab.hwnd).second) continue;
         auto it=std::find_if(windows.begin(),windows.end(),[&](const auto& w){return w.root==tab.root;});
-        if (it==windows.end()) windows.push_back({tab.root,tab.process,{tab.path}});
-        else it->paths.push_back(tab.path);
+        if (it==windows.end()) windows.push_back({tab.root,tab.process,{tab.path},{tab.hwnd}});
+        else {
+            it->paths.push_back(tab.path);
+            it->tabHandles.push_back(tab.hwnd);
+        }
     }
     return windows;
 }
@@ -1186,9 +1191,11 @@ static void PopulatePicker() {
         PickerRow row{PickerRowKind::OpenWindow,title,WindowSummary(window.paths)};
         row.root=window.root; row.process=window.process; row.expanded=expanded;
         addRow(std::move(row));
-        if (expanded) for (const auto& path:window.paths) {
+        if (expanded) for (size_t i=0;i<window.paths.size();++i) {
+            const auto& path=window.paths[i];
             PickerRow child{PickerRowKind::OpenChild,PickerFolderName(path),PathDescription(path)};
             child.root=window.root; child.process=window.process; child.indented=true; child.path=path;
+            child.tab=window.tabHandles[i];
             addRow(std::move(child));
         }
     }
@@ -1308,6 +1315,85 @@ static void TogglePickerGroup(size_t index) {
     }
 }
 
+// A live tab is identified by its Shell browser HWND, not by its display
+// name, path or position (which can change even while the picker is open).
+static bool IsLivePickerTab(HWND root,DWORD process,HWND tab) {
+    wchar_t cls[64]{};
+    return IsLiveExplorerWindow(root,process) && tab && IsWindow(tab) &&
+        GetParent(tab)==root && GetClassNameW(tab,cls,ARRAYSIZE(cls)) &&
+        wcscmp(cls,L"ShellTabWindowClass")==0;
+}
+
+static HWND ActiveExplorerTab(HWND root) {
+    // Explorer places the active ShellTabWindowClass first in child Z-order.
+    return FindWindowExW(root,nullptr,L"ShellTabWindowClass",nullptr);
+}
+
+static bool PickerModifiersDown() {
+    for (int key:{VK_CONTROL,VK_SHIFT,VK_MENU,VK_LWIN,VK_RWIN,VK_TAB}) {
+        if (GetAsyncKeyState(key)&0x8000) return true;
+    }
+    return false;
+}
+
+static bool CycleExplorerTab() {
+    INPUT input[4]{};
+    for (auto& event:input) event.type=INPUT_KEYBOARD;
+    input[0].ki.wVk=VK_CONTROL;
+    input[1].ki.wVk=VK_TAB;
+    input[2].ki.wVk=VK_TAB; input[2].ki.dwFlags=KEYEVENTF_KEYUP;
+    input[3].ki.wVk=VK_CONTROL; input[3].ki.dwFlags=KEYEVENTF_KEYUP;
+    UINT sent=SendInput(ARRAYSIZE(input),input,sizeof(INPUT));
+    if (sent==ARRAYSIZE(input)) return true;
+    // Release any injected key whose down event was accepted if the input
+    // batch was only partially submitted.
+    if (sent>0 && sent<ARRAYSIZE(input)) {
+        if (sent==2) SendInput(1,&input[2],sizeof(INPUT));
+        SendInput(1,&input[3],sizeof(INPUT));
+    }
+    return false;
+}
+
+static bool SwitchToExplorerTab(HWND root,DWORD process,HWND tab) {
+    // Only cycle existing tabs using Explorer's native Ctrl+Tab shortcut.
+    // Confirm selection by HWND, including duplicate paths, and never
+    // navigate, create a tab, or send more keys after foreground is lost.
+    const auto live=[&]{
+        return g_bRunning && GetForegroundWindow()==root && !IsIconic(root) &&
+            IsLivePickerTab(root,process,tab);
+    };
+    if (!live()) return false;
+    HWND active=ActiveExplorerTab(root);
+    if (active==tab) return true;
+    if (!active) return false;
+    // Count native tab windows, not the potentially incomplete COM snapshot.
+    size_t count=0;
+    for (HWND child=nullptr;
+        (child=FindWindowExW(root,child,L"ShellTabWindowClass",nullptr))!=nullptr && count<1000;)
+        ++count;
+    const auto deadline=GetTickCount64()+5000;
+    std::set<HWND> visited{active};
+    for (size_t step=1;step<count && live() && GetTickCount64()<deadline;++step) {
+        // The previous input batch may still be releasing its modifiers.
+        const auto releaseDeadline=GetTickCount64()+120;
+        while (live() && PickerModifiersDown() && GetTickCount64()<releaseDeadline) Sleep(10);
+        if (PickerModifiersDown() || ActiveExplorerTab(root)!=active) return false;
+        if (!live() || !CycleExplorerTab()) return false;
+        const auto stepDeadline=GetTickCount64()+450;
+        HWND next=nullptr;
+        do {
+            if (!live()) return false;
+            next=ActiveExplorerTab(root);
+            if (next && next!=active) break;
+            Sleep(15);
+        } while (GetTickCount64()<stepDeadline && GetTickCount64()<deadline);
+        if (next==tab) return true;
+        if (!next || !visited.insert(next).second) return false;
+        active=next;
+    }
+    return false;
+}
+
 static void OpenPickerRow(HWND hwnd,size_t index,PickerAction action=PickerAction::Main) {
     if (!hwnd || !PickerRowActionable(index)) return;
     const auto row=g_pickerRows[index];
@@ -1315,14 +1401,27 @@ static void OpenPickerRow(HWND hwnd,size_t index,PickerAction action=PickerActio
     if (PickerParent(row) && action==PickerAction::Main) { TogglePickerGroup(index); return; }
     if (row.kind==PickerRowKind::OpenWindow || row.kind==PickerRowKind::OpenChild) {
         HWND target=row.root;
-        if (!IsLiveExplorerWindow(target,row.process)) {
+        const bool switchTab=row.kind==PickerRowKind::OpenChild;
+        if (!IsLiveExplorerWindow(target,row.process) ||
+            (switchTab && !IsLivePickerTab(target,row.process,row.tab))) {
             g_pickerOpenWindows=CollectOtherWindows(g_pickerTarget);
             PopulatePicker(); FitPickerHeight(); return;
         }
         if (IsIconic(target)) ShowWindowAsync(target,SW_RESTORE);
         bool focused=SetForegroundWindow(target)!=FALSE;
         DestroyWindow(hwnd);
-        if (!focused && IsLiveExplorerWindow(target,row.process) && !SetForegroundWindow(target)) FlashWindow(target,TRUE);
+        if (!focused && IsLiveExplorerWindow(target,row.process)) focused=SetForegroundWindow(target)!=FALSE;
+        if (!focused) { if (IsLiveExplorerWindow(target,row.process)) FlashWindow(target,TRUE); return; }
+        if (switchTab) {
+            // Give an asynchronously restored/activated window time to become
+            // ready, and let keyboard activation modifiers be released.
+            const auto deadline=GetTickCount64()+350;
+            while (g_bRunning && GetForegroundWindow()==target &&
+                   (IsIconic(target) || PickerModifiersDown()) && GetTickCount64()<deadline)
+                Sleep(15);
+            if (!SwitchToExplorerTab(target,row.process,row.tab))
+                Wh_Log(L"Picker: could not activate requested existing tab.");
+        }
         return;
     }
     if (!row.history) return;
@@ -1364,7 +1463,7 @@ static RECT PickerRemoveRect(const RECT& r) {
 }
 static RECT PickerPrimaryRect(const PickerRow& row,const RECT& r) {
     int right=r.right-PickerPx(PickerClosed(row)?34:5);
-    int width=PickerPx(row.kind==PickerRowKind::ClosedWindow?93:row.kind==PickerRowKind::OpenChild?82:55);
+    int width=PickerPx(row.kind==PickerRowKind::ClosedWindow?93:row.kind==PickerRowKind::OpenWindow?88:row.kind==PickerRowKind::OpenChild?70:55);
     int center=(r.top+r.bottom)/2;
     return {right-width,center-PickerPx(12),right,center+PickerPx(12)};
 }
@@ -1532,7 +1631,7 @@ static void DrawPickerRow(const DRAWITEMSTRUCT& item) {
     if (parent || (hover && g_hoverAction==PickerAction::Primary))
         RoundPickerRect(item.hDC,primary,g_bg,g_border,PickerPx(5));
     const wchar_t* label=row.kind==PickerRowKind::ClosedWindow?L"Restore window":
-        row.kind==PickerRowKind::ClosedTab?L"Restore":row.kind==PickerRowKind::OpenChild?L"Switch window":L"Switch";
+        row.kind==PickerRowKind::ClosedTab?L"Restore":row.kind==PickerRowKind::OpenChild?L"Switch tab":L"Switch window";
     PickerText(item.hDC,label,primary,g_pickerSmallFont,g_accent,DT_SINGLELINE|DT_CENTER|DT_VCENTER);
     if (closed) {
         if (hover && g_hoverAction==PickerAction::Remove) RoundPickerRect(item.hDC,remove,g_bg,g_border,PickerPx(6));
