@@ -95,3 +95,24 @@ The flyout retains the original paths-only JSON file. Closing-time labels are no
 - [ ] v0.4.4: turn Allow duplicate tabs on, close two tabs at the same location, confirm both history entries appear and Restore all opens both (even if the location is already open). Turn it off and verify duplicates in saved history collapse to the newest entry; confirm existing normal tabs are unaffected.
 
 - [ ] v0.4.5: change Maximum closed tabs, Restore all closed tabs, and Allow duplicate tabs in Windhawk, click Save settings, switch to Explorer, and verify each changed behavior without disabling or enabling the mod. Test quickly after Save and after waiting, and verify the picker Restore all action remains independent.
+
+
+## PR 5: grouped window history and session restoration (v0.5.0)
+
+For first validation, keep Continue where you left off and Restore all closed tabs disabled. Allow at least two seconds after opening or closing tabs so the polling thread observes the changes.
+
+- [ ] Compile the updated source. Prior closed history remains visible.
+- [ ] Open two windows, with Downloads/Documents in A and Projects/Videos in B. Close A. From B, Ctrl+Shift+T creates a separate A with both tabs. B stays unchanged.
+- [ ] Close A, then B, waiting after each closure. Launch Explorer and press Ctrl+Shift+T twice. B is restored first, then A.
+- [ ] Close one tab, then a whole window, then one more tab. Undo in reverse closure order.
+- [ ] Picker shows window groups with tab counts and folder names. Search by a child folder, click the group to restore it, or click X to delete the whole group. Clear history must not remove open session data.
+- [ ] Restore all respects window groups and dismisses the picker. Verify the history limit counts folders, not rows.
+- [ ] Test identical folder paths in one window and across two windows with Allow duplicate tabs on and off.
+- [ ] Enable Continue where you left off via Save settings (no re-enable). Close one of two windows, then close the final window. Relaunch Explorer: final window is restored automatically; Ctrl+Shift+T restores the earlier one.
+- [ ] Open another Explorer window while a session is already open. No automatic restoration should occur.
+- [ ] Open two windows with distinct folders, wait for the session snapshot, restart Windows Explorer from Task Manager, then open Explorer and verify both sets of tabs restore separately. Repeat after a normal Windows restart.
+- [ ] Turn Continue where you left off off and close/reopen Explorer. It opens normally and Ctrl+Shift+T still restores closures.
+- [ ] Test a missing location, partial recovery, default This PC startup, and Windows' native folder restoration setting. Unconfirmed locations must remain recoverable through history.
+- [ ] Verify the local JSON files are valid and the closed history remains independent from the open session. Do not share private paths.
+
+Known: very rapid events can escape polling, exact visual order and selected tab are best effort/not restored, and Windows shell-specific behavior must be verified locally. Session restoration uses a short repeat-crash guard.
