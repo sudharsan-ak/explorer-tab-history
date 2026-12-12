@@ -1,8 +1,8 @@
 // ==WindhawkMod==
 // @id              explorer-persistent-tab-history
 // @name            Explorer Persistent Tab History
-// @description     Persistent closed-tab history, restore modes and a searchable history picker
-// @version         0.4.5
+// @description     Persistent tab and window history with optional session restoration
+// @version         0.5.0
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak
 // @license         MIT
@@ -15,11 +15,12 @@
 # Explorer Persistent Tab History
 
 Press Ctrl+Shift+T in an active File Explorer window to reopen the last
-closed folder tab (including This PC), or enable Restore all closed tabs in Settings
-to reopen the entire saved history from oldest to newest.
+closed folder tab or entire closed Explorer window, newest closure first.
+Enable Restore all closed tabs to reopen the entire saved history from oldest
+to newest, preserving closed window groups.
 
 Press Ctrl+Shift+Y to open a compact Recently closed tabs flyout beside
-Explorer. Click a folder to restore it, click its X to remove the entry,
+Explorer. Click a folder or window group to restore it, click its X to remove the entry,
 or use Restore all to reopen the saved history and dismiss the flyout.
 Clear history requires a second confirmation click.
 
@@ -27,10 +28,15 @@ History is saved locally and survives restarting Explorer or Windows.
 By default, history retains unique folder locations, newest closure first,
 and skips locations already open in the target Explorer window. Enable
 Allow duplicate tabs to remember and restore individual duplicate closures.
-The configurable history limit defaults to 100 entries. Settings apply
+The configurable history limit defaults to 100 closed tabs, counting tabs
+in window groups individually. Settings apply
 without disabling and re-enabling the mod.
 
-History file: %LOCALAPPDATA%\ExplorerTabHistory\history.json
+Enable Continue where you left off to recover the last open Explorer session
+on the next launch, including separate windows. This does not launch Explorer
+at Windows startup. Recently closed history is independent of session recovery.
+
+Local files: %LOCALAPPDATA%\ExplorerTabHistory\history.json and session.json
 
 Based on File Explorer Reopen Closed Tab by Armaninyow (MIT).
 Disable the original mod before enabling this one.
@@ -41,13 +47,16 @@ Disable the original mod before enabling this one.
 /*
 - historyLimit: 100
   $name: Maximum closed tabs
-  $description: Number of closed tabs retained (1 to 1000).
+  $description: Total saved closed tabs (1 to 1000), including tabs within closed windows.
 - restoreAll: false
   $name: Restore all closed tabs
-  $description: Ctrl+Shift+T reopens all saved tabs instead of just the most recently closed one.
+  $description: Ctrl+Shift+T reopens all saved closure actions instead of only the most recent tab or window.
 - allowDuplicateTabs: false
   $name: Allow duplicate tabs
-  $description: Save and restore each closed tab separately, even when its location is already open. Turning this off removes older duplicate history entries.
+  $description: Preserve duplicate folder locations when saving and restoring. Turning this off removes older duplicate history locations.
+- continueSession: false
+  $name: Continue where you left off
+  $description: Restore previously open Explorer windows and tabs on the next new session, including after a restart.
 */
 // ==/WindhawkModSettings==
 
@@ -61,6 +70,7 @@ Disable the original mod before enabling this one.
 #include <shellapi.h>
 #include <shlwapi.h>
 #include <exdisp.h>
+#include <oleacc.h>
 #include <vector>
 #include <string>
 #include <map>
@@ -84,7 +94,17 @@ static std::mutex g_mutex;
 
 // Key: HWND of the top-level browser — stable for the tab's lifetime.
 // Value: last known path for that tab.
-static std::map<HWND, std::wstring> g_knownTabs;
+struct ObservedTab {
+    HWND hwnd = nullptr;
+    HWND root = nullptr;
+    std::wstring path;
+    DWORD process = 0;
+};
+using Paths = std::vector<std::wstring>;
+using Windows = std::vector<Paths>;
+static std::vector<ObservedTab> g_knownTabs;
+static std::map<HWND,uint64_t> g_destroyOrder;
+static uint64_t g_destroySequence=0;
 // Native new tabs can briefly show This PC during a restore. Only track
 // their real destination, not a transient default-location placeholder.
 static std::set<HWND> g_restorePlaceholders;
@@ -92,7 +112,8 @@ static std::set<HWND> g_restorePlaceholders;
 // Undo stack: back = most recently closed.
 struct HistoryEntry {
     uint64_t id;
-    std::wstring path;
+    Paths paths;
+    bool window = false;
 };
 static std::vector<HistoryEntry> g_closedTabStack;
 static uint64_t g_nextHistoryId = 1;
@@ -100,6 +121,16 @@ static size_t g_historyLimit = 100;
 static std::atomic_bool g_restoreAll{false};
 static std::atomic_bool g_allowDuplicateTabs{false};
 static std::atomic_bool g_restoreAllPending{false};
+static std::atomic_bool g_continueSession{false};
+static std::atomic_bool g_sessionRestorePending{false};
+static std::atomic_bool g_reseedTabs{false};
+static std::atomic_bool g_endingSession{false};
+static std::atomic<ULONGLONG> g_lastAutoRestoreTick{0};
+static Windows g_sessionWindows;
+static bool g_sessionLastClosed = false;
+static std::wstring g_sessionFile;
+static bool g_sessionWritable = false;
+static constexpr UINT MSG_RESTORE_SESSION = WM_APP + 4;
 static constexpr UINT MSG_RESTORE = WM_APP + 1;
 static constexpr UINT MSG_HISTORY_PICKER = WM_APP + 2;
 static constexpr UINT MSG_RESTORE_SELECTED = WM_APP + 3;
@@ -113,11 +144,13 @@ static DWORD  g_dwRestoreThreadId = 0;
 
 // Foreground event hook — adjusts polling interval
 static HWINEVENTHOOK g_hForegroundHook = NULL;
+static HWINEVENTHOOK g_hDestroyHook = NULL;
 static std::atomic_bool g_bExplorerForeground{false};
 
 
 // ---------------------------------------------------------------------------
-// Persistent history. The JSON file is an array of folder paths, oldest first.
+// Persistent history. JSON strings are tabs; nested arrays are window actions.
+// Both formats are oldest-first and legacy plain-string files remain readable.
 // Non-ASCII UTF-16 code units are escaped, including surrogate pairs, so the
 // file is valid ASCII/UTF-8 JSON without lossy conversion. No folder paths are
 // included in logs. All history mutation and disk I/O use g_mutex.
@@ -145,89 +178,97 @@ static bool SameLocation(const std::wstring& a, const std::wstring& b) {
     return CompareStringOrdinal(keyA.c_str(), -1, keyB.c_str(), -1, TRUE) == CSTR_EQUAL;
 }
 
-static void RememberClosedLocationLocked(const std::wstring& path) {
-    if (path.empty()) return;
-    if (!g_allowDuplicateTabs) {
-        // One entry per location, most recently closed last. Removing the old ID
-        // also prevents a stale picker click from acting on the new closure.
-        g_closedTabStack.erase(std::remove_if(g_closedTabStack.begin(), g_closedTabStack.end(),
-            [&](const HistoryEntry& item) { return SameLocation(item.path, path); }),
-            g_closedTabStack.end());
-    }
-    g_closedTabStack.push_back({g_nextHistoryId++, path});
+static size_t HistoryTabCount(const std::vector<HistoryEntry>& entries) {
+    size_t count = 0;
+    for (const auto& entry : entries) count += entry.paths.size();
+    return count;
 }
 
-// Preserve existing IDs and the newest occurrence so an open picker never
-// accidentally operates on another row when switching to unique mode.
+static bool ContainsPath(const Paths& paths, const std::wstring& path) {
+    return std::any_of(paths.begin(), paths.end(),
+        [&](const auto& p) { return SameLocation(p, path); });
+}
+
+static Paths UniquePaths(const Paths& paths) {
+    Paths result;
+    for (const auto& path : paths) if (!path.empty() && !ContainsPath(result, path)) result.push_back(path);
+    return result;
+}
+
 static void RemoveDuplicateHistoryLocked() {
-    std::vector<HistoryEntry> newestFirst;
-    for (auto it=g_closedTabStack.rbegin(); it!=g_closedTabStack.rend(); ++it) {
-        if (!std::any_of(newestFirst.begin(),newestFirst.end(),
-            [&](const HistoryEntry& other){return SameLocation(it->path,other.path);}))
-            newestFirst.push_back(*it);
+    // Keep the newest occurrence of each location, retaining window identity
+    // even when only one of its original tabs remains after deduplication.
+    Paths seen;
+    for (auto it = g_closedTabStack.rbegin(); it != g_closedTabStack.rend(); ++it) {
+        Paths unique;
+        for (const auto& path : it->paths) {
+            if (!ContainsPath(seen, path)) { unique.push_back(path); seen.push_back(path); }
+        }
+        it->paths = std::move(unique);
     }
-    std::reverse(newestFirst.begin(),newestFirst.end());
-    g_closedTabStack=std::move(newestFirst);
+    g_closedTabStack.erase(std::remove_if(g_closedTabStack.begin(), g_closedTabStack.end(),
+        [](const auto& e) { return e.paths.empty(); }), g_closedTabStack.end());
+}
+
+static void RememberClosedLocked(Paths paths, bool window) {
+    paths.erase(std::remove_if(paths.begin(), paths.end(), [](const auto& p) { return p.empty(); }), paths.end());
+    if (paths.empty()) return;
+    g_closedTabStack.push_back({g_nextHistoryId++, std::move(paths), window});
+    if (!g_allowDuplicateTabs) RemoveDuplicateHistoryLocked();
 }
 
 static void TrimHistoryLocked() {
-    if (g_closedTabStack.size() > g_historyLimit) {
-        g_closedTabStack.erase(g_closedTabStack.begin(),
-            g_closedTabStack.begin() + (g_closedTabStack.size() - g_historyLimit));
-    }
+    // Limit counts folders, not rows. Remove whole old actions so groups stay
+    // intact, except if a single window itself exceeds the configured limit.
+    while (g_closedTabStack.size() > 1 && HistoryTabCount(g_closedTabStack) > g_historyLimit)
+        g_closedTabStack.erase(g_closedTabStack.begin());
+    if (!g_closedTabStack.empty() && g_closedTabStack.front().paths.size() > g_historyLimit)
+        g_closedTabStack.front().paths.resize(g_historyLimit);
 }
 
-static std::string HistoryJsonLocked() {
+static void AppendJsonPath(std::string& out, const std::wstring& path) {
     static constexpr char hex[] = "0123456789abcdef";
-    std::string out = "[\n";
-    for (size_t i = 0; i < g_closedTabStack.size(); ++i) {
-        if (i) out += ",\n";
-        out += "  \"";
-        for (wchar_t c : g_closedTabStack[i].path) {
-            if (c == L'\\' || c == L'"') {
-                out += '\\';
-                out += static_cast<char>(c);
-            } else if (c >= 32 && c <= 126) {
-                out += static_cast<char>(c);
-            } else {
-                unsigned u = static_cast<unsigned>(c);
-                out += "\\u";
-                for (int shift = 12; shift >= 0; shift -= 4)
-                    out += hex[(u >> shift) & 15];
-            }
+    out += '"';
+    for (wchar_t c : path) {
+        if (c == L'\\' || c == L'"') { out += '\\'; out += static_cast<char>(c); }
+        else if (c >= 32 && c <= 126) out += static_cast<char>(c);
+        else {
+            out += "\\u";
+            for (int shift = 12; shift >= 0; shift -= 4) out += hex[(static_cast<unsigned>(c) >> shift) & 15];
         }
-        out += '"';
     }
-    out += "\n]\n";
-    return out;
+    out += '"';
 }
 
-static bool ParseHistoryJson(const std::string& text,
-                             std::vector<std::wstring>& paths) {
-    size_t i = 0;
-    auto space = [&]() {
-        while (i < text.size() && (text[i] == ' ' || text[i] == '\t' ||
-               text[i] == '\r' || text[i] == '\n')) ++i;
-    };
-    auto take = [&](char c) {
-        space();
-        if (i >= text.size() || text[i] != c) return false;
-        ++i;
-        return true;
-    };
-    if (!take('[')) return false;
-    if (take(']')) { space(); return i == text.size(); }
-    do {
+static std::string EntriesJson(const std::vector<HistoryEntry>& entries) {
+    // Existing string entries remain valid. Nested arrays represent windows.
+    std::string out = "[\n";
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if (i) out += ",\n";
+        const auto& entry = entries[i];
+        out += "  ";
+        if (entry.window) out += '[';
+        for (size_t j = 0; j < entry.paths.size(); ++j) {
+            if (j) out += ", ";
+            AppendJsonPath(out, entry.paths[j]);
+        }
+        if (entry.window) out += ']';
+    }
+    return out + "\n]\n";
+}
+
+static bool ParseEntriesJson(const std::string& text, std::vector<HistoryEntry>& entries) {
+    size_t i = 0, total = 0;
+    auto space = [&]() { while (i < text.size() && (text[i]==' ' || text[i]=='\t' || text[i]=='\r' || text[i]=='\n')) ++i; };
+    auto take = [&](char c) { space(); if (i >= text.size() || text[i] != c) return false; ++i; return true; };
+    auto readPath = [&](std::wstring& path) {
         if (!take('"')) return false;
-        std::wstring path;
-        bool closed = false;
         while (i < text.size()) {
             unsigned char c = static_cast<unsigned char>(text[i++]);
-            if (c == '"') { closed = true; break; }
+            if (c == '"') { ++total; return !path.empty() && total <= 10000; }
             if (c == '\\') {
                 if (i >= text.size()) return false;
-                char escaped = text[i++];
-                switch (escaped) {
+                switch (text[i++]) {
                     case '"': path += L'"'; break;
                     case '\\': path += L'\\'; break;
                     case '/': path += L'/'; break;
@@ -237,42 +278,50 @@ static bool ParseHistoryJson(const std::string& text,
                     case 'r': path += L'\r'; break;
                     case 't': path += L'\t'; break;
                     case 'u': {
-                        if (text.size() - i < 4) return false;
+                        if (text.size()-i < 4) return false;
                         unsigned value = 0;
-                        for (int j = 0; j < 4; ++j) {
-                            char digit = text[i++];
-                            int n = digit >= '0' && digit <= '9' ? digit - '0' :
-                                    digit >= 'a' && digit <= 'f' ? digit - 'a' + 10 :
-                                    digit >= 'A' && digit <= 'F' ? digit - 'A' + 10 : -1;
-                            if (n < 0) return false;
-                            value = (value << 4) | static_cast<unsigned>(n);
+                        for (int j=0; j<4; ++j) {
+                            char digit=text[i++];
+                            int n=digit>='0'&&digit<='9'?digit-'0':digit>='a'&&digit<='f'?digit-'a'+10:digit>='A'&&digit<='F'?digit-'A'+10:-1;
+                            if (n<0) return false;
+                            value=(value<<4)|static_cast<unsigned>(n);
                         }
-                        if (value == 0) return false;
-                        path += static_cast<wchar_t>(value);
-                        break;
+                        if (!value) return false;
+                        path += static_cast<wchar_t>(value); break;
                     }
                     default: return false;
                 }
             } else {
-                if (c < 32 || c > 126) return false;
+                if (c<32 || c>126) return false;
                 path += static_cast<wchar_t>(c);
             }
-            if (path.size() > 32767) return false;
+            if (path.size()>32767) return false;
         }
-        if (!closed || path.empty()) return false;
-        paths.push_back(std::move(path));
-        if (paths.size() > 1000) return false;
-        space();
-        if (take(']')) { space(); return i == text.size(); }
+        return false;
+    };
+    if (!take('[')) return false;
+    if (take(']')) { space(); return i==text.size(); }
+    do {
+        HistoryEntry entry{};
+        entry.window=take('[');
+        do {
+            std::wstring path;
+            if (!readPath(path)) return false;
+            entry.paths.push_back(std::move(path));
+            if (!entry.window) break;
+            if (take(']')) break;
+            if (!take(',')) return false;
+        } while (true);
+        entries.push_back(std::move(entry));
+        if (take(']')) { space(); return i==text.size(); }
     } while (take(','));
     return false;
 }
 
-static bool SaveHistoryLocked() {
-    if (!g_historyWritable) return false;
-    const std::string data = HistoryJsonLocked();
+
+static bool AtomicSave(const std::wstring& destination, const std::string& data) {
     if (data.size() > MAX_HISTORY_FILE_BYTES) return false;
-    const std::wstring temp = g_historyFile + L".tmp";
+    const std::wstring temp = destination + L".tmp";
     HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr,
                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
@@ -285,7 +334,7 @@ static bool SaveHistoryLocked() {
               FlushFileBuffers(file);
     CloseHandle(file);
     if (ok) {
-        ok = MoveFileExW(temp.c_str(), g_historyFile.c_str(),
+        ok = MoveFileExW(temp.c_str(), destination.c_str(),
                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
     }
     if (!ok) {
@@ -293,6 +342,53 @@ static bool SaveHistoryLocked() {
         DeleteFileW(temp.c_str());
     }
     return ok;
+}
+
+static bool SaveHistoryLocked() {
+    return g_historyWritable && AtomicSave(g_historyFile, EntriesJson(g_closedTabStack));
+}
+
+static void SaveSessionLocked(const Windows& windows, bool lastClosed) {
+    if (windows.empty()) return; // never erase the last recoverable session
+    if (g_sessionWindows == windows && g_sessionLastClosed == lastClosed) return;
+    std::vector<HistoryEntry> entries;
+    for (const auto& paths : windows) entries.push_back({0, paths, true});
+    std::string data = lastClosed ? "{\"lastClosed\":true,\"windows\":" : "{\"lastClosed\":false,\"windows\":";
+    data += EntriesJson(entries) + "}";
+    if (g_sessionWritable && !AtomicSave(g_sessionFile, data)) return;
+    g_sessionWindows = windows;
+    g_sessionLastClosed = lastClosed;
+}
+
+static bool ReadLocalFile(const std::wstring& path, std::string& data, bool& missing) {
+    missing = false;
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) { missing = GetLastError()==ERROR_FILE_NOT_FOUND; return false; }
+    LARGE_INTEGER size{};
+    bool ok = GetFileSizeEx(file,&size) && size.QuadPart>0 && size.QuadPart<=MAX_HISTORY_FILE_BYTES;
+    if (ok) {
+        data.resize(static_cast<size_t>(size.QuadPart));
+        DWORD read=0;
+        ok=ReadFile(file,data.data(),static_cast<DWORD>(data.size()),&read,nullptr) && read==data.size();
+    }
+    CloseHandle(file);
+    return ok;
+}
+
+static void LoadSessionLocked() {
+    std::string data;
+    bool missing;
+    if (!ReadLocalFile(g_sessionFile,data,missing)) { g_sessionWritable=missing; return; }
+    const std::string closed="{\"lastClosed\":true,\"windows\":", active="{\"lastClosed\":false,\"windows\":";
+    bool wasClosed=data.rfind(closed,0)==0;
+    const auto& prefix=wasClosed?closed:active;
+    std::vector<HistoryEntry> entries;
+    if (data.rfind(prefix,0)!=0 || data.back()!='}' || !ParseEntriesJson(data.substr(prefix.size(),data.size()-prefix.size()-1),entries)) return;
+    for (const auto& entry:entries) if (!entry.window) return;
+    for (auto& entry:entries) g_sessionWindows.push_back(std::move(entry.paths));
+    g_sessionLastClosed=wasClosed;
+    g_sessionWritable=true;
 }
 
 // Windhawk's tool process may not receive every settings-change callback.
@@ -307,10 +403,10 @@ static void ApplySettingsLocked(size_t limit, bool restoreAll, bool allowDuplica
     g_restoreAll = restoreAll;
     g_allowDuplicateTabs = allowDuplicates;
 
-    size_t before = g_closedTabStack.size();
+    size_t before = HistoryTabCount(g_closedTabStack);
     if (previousDuplicates && !allowDuplicates) RemoveDuplicateHistoryLocked();
     TrimHistoryLocked();
-    if (before != g_closedTabStack.size()) SaveHistoryLocked();
+    if (before != HistoryTabCount(g_closedTabStack)) SaveHistoryLocked();
     Wh_Log(L"Settings applied: history limit=%u, restore all=%d, duplicates=%d",
         static_cast<unsigned>(g_historyLimit), restoreAll ? 1 : 0, allowDuplicates ? 1 : 0);
 }
@@ -320,10 +416,12 @@ static void RefreshSettings() {
     const size_t limit = ReadHistoryLimit();
     const bool restoreAll = Wh_GetIntSetting(L"restoreAll") != 0;
     const bool allowDuplicates = Wh_GetIntSetting(L"allowDuplicateTabs") != 0;
+    g_continueSession = Wh_GetIntSetting(L"continueSession") != 0;
     ApplySettingsLocked(limit, restoreAll, allowDuplicates);
 }
 
 static void LoadHistoryLocked() {
+    g_continueSession = Wh_GetIntSetting(L"continueSession") != 0;
     g_historyLimit = ReadHistoryLimit();
     g_restoreAll = Wh_GetIntSetting(L"restoreAll") != 0;
     g_allowDuplicateTabs = Wh_GetIntSetting(L"allowDuplicateTabs") != 0;
@@ -342,6 +440,8 @@ static void LoadHistoryLocked() {
         return;
     }
     g_historyFile = dir + L"\\history.json";
+    g_sessionFile = dir + L"\\session.json";
+    LoadSessionLocked();
     HANDLE file = CreateFileW(g_historyFile.c_str(), GENERIC_READ,
                              FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -364,8 +464,8 @@ static void LoadHistoryLocked() {
                       &read, nullptr) && read == data.size();
     }
     CloseHandle(file);
-    std::vector<std::wstring> paths;
-    if (!ok || !ParseHistoryJson(data, paths)) {
+    std::vector<HistoryEntry> entries;
+    if (!ok || !ParseEntriesJson(data, entries)) {
         // Preserve the unreadable file for manual recovery rather than silently
         // replacing it with an empty history.
         Wh_Log(L"History: invalid file; keeping it untouched, using session history.");
@@ -373,10 +473,11 @@ static void LoadHistoryLocked() {
     }
     // Load each closure or deduplicate older occurrences depending on the
     // saved setting. Preserve chronological order of the retained entries.
-    for (const auto& path : paths) RememberClosedLocationLocked(path);
+    size_t before = HistoryTabCount(entries);
+    for (auto& entry : entries) RememberClosedLocked(std::move(entry.paths), entry.window);
     g_historyWritable = true;
     TrimHistoryLocked();
-    if (paths.size() != g_closedTabStack.size()) SaveHistoryLocked();
+    if (before != HistoryTabCount(g_closedTabStack)) SaveHistoryLocked();
     Wh_Log(L"History: loaded %u entries.", static_cast<unsigned>(g_closedTabStack.size()));
 }
 
@@ -385,10 +486,7 @@ static void LoadHistoryLocked() {
 // Returns a map of HWND -> current path.
 // ---------------------------------------------------------------------------
 
-struct TabInfo {
-    HWND         hwnd;
-    std::wstring path;
-};
+using TabInfo = ObservedTab;
 
 // This PC is a virtual Shell folder, not a drive-backed path. Persist a
 // stable identifier in the existing paths-only history format.
@@ -476,7 +574,13 @@ static std::vector<TabInfo> GetCurrentTabs(bool* valid = nullptr) {
                         }
                         pSV->Release();
                     }
-                    tabs.push_back({hwnd, std::move(folderPath)});
+                    HWND root=GetAncestor(hwnd,GA_ROOT);
+                    wchar_t cls[64]{};
+                    DWORD process=0;
+                    if (root && GetClassNameW(root,cls,ARRAYSIZE(cls)) && wcscmp(cls,L"CabinetWClass")==0) {
+                        GetWindowThreadProcessId(root,&process);
+                        tabs.push_back({hwnd,root,std::move(folderPath),process});
+                    }
                 }
                 pSB->Release();
             }
@@ -495,57 +599,7 @@ static std::vector<TabInfo> GetCurrentTabs(bool* valid = nullptr) {
 // use: WM_COMMAND 0xA21B opens a new tab, then we navigate it to the path.
 // ---------------------------------------------------------------------------
 
-static bool OpenAsTab(HWND hwndExplorer, const std::wstring& path) {
-    HWND hwndTabStrip = FindWindowExW(hwndExplorer, nullptr,
-                                      L"ShellTabWindowClass", nullptr);
-    if (!hwndTabStrip) return false;
-
-    bool valid = false;
-    auto before = GetCurrentTabs(&valid);
-    if (!valid) return false;
-    // A location already open in this Explorer window needs no extra tab.
-    // Do not skip tabs in other Explorer windows.
-    if (!g_allowDuplicateTabs) {
-        for (const auto& t : before) {
-            if (GetAncestor(t.hwnd, GA_ROOT) == hwndExplorer && SameLocation(t.path, path))
-                return true;
-        }
-    }
-    auto existed = [&](HWND hwnd) {
-        return std::any_of(before.begin(), before.end(),
-                           [&](const TabInfo& t) { return t.hwnd == hwnd; });
-    };
-
-    DWORD_PTR result = 0;
-    if (!SendMessageTimeoutW(hwndTabStrip, WM_COMMAND, 0xA21B, 0,
-                              SMTO_ABORTIFHUNG, 1000, &result)) return false;
-
-    HWND newTab = nullptr;
-    std::wstring observedPath;
-    ULONGLONG deadline = GetTickCount64() + 3000;
-    while (g_bRunning && GetTickCount64() < deadline && !newTab) {
-        auto after = GetCurrentTabs(&valid);
-        if (valid) {
-            for (const auto& t : after) {
-                if (!existed(t.hwnd) && GetAncestor(t.hwnd, GA_ROOT) == hwndExplorer) {
-                    if (newTab && newTab != t.hwnd) return false;
-                    newTab = t.hwnd;
-                    observedPath = t.path;
-                }
-            }
-        }
-        if (!newTab) Sleep(50);
-    }
-    if (!newTab) return false;
-    // If the new tab is already at the destination, no navigation is needed.
-    if (SameLocation(path, observedPath)) return true;
-    // A default This PC view is only a temporary step in restoring another
-    // location. Never add that placeholder to closed history if it vanishes.
-    if (!IsThisPCPath(path) && (observedPath.empty() || IsThisPCPath(observedPath))) {
-        std::lock_guard<std::mutex> lk(g_mutex);
-        g_restorePlaceholders.insert(newTab);
-    }
-
+static bool NavigateTab(HWND hwndExplorer, HWND newTab, const std::wstring& path) {
     IShellWindows* pSW = nullptr;
     if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr,
                                 CLSCTX_ALL, IID_PPV_ARGS(&pSW)))) return false;
@@ -605,7 +659,8 @@ static bool OpenAsTab(HWND hwndExplorer, const std::wstring& path) {
 
     // Navigate2 is asynchronous. Only consume an undo entry if its intended
     // tab actually reaches the original filesystem or supported Shell location.
-    deadline = GetTickCount64() + 4000;
+    ULONGLONG deadline = GetTickCount64() + 4000;
+    bool valid = false;
     while (g_bRunning && GetTickCount64() < deadline) {
         auto after = GetCurrentTabs(&valid);
         if (valid) {
@@ -618,35 +673,152 @@ static bool OpenAsTab(HWND hwndExplorer, const std::wstring& path) {
     return false;
 }
 
+static bool OpenAsTab(HWND hwndExplorer, const std::wstring& path) {
+    HWND hwndTabStrip = FindWindowExW(hwndExplorer, nullptr,
+                                      L"ShellTabWindowClass", nullptr);
+    if (!hwndTabStrip) return false;
+
+    bool valid = false;
+    auto before = GetCurrentTabs(&valid);
+    if (!valid) return false;
+    // A location already open in this Explorer window needs no extra tab.
+    // Do not skip tabs in other Explorer windows.
+    if (!g_allowDuplicateTabs) {
+        for (const auto& t : before) {
+            if (GetAncestor(t.hwnd, GA_ROOT) == hwndExplorer && SameLocation(t.path, path))
+                return true;
+        }
+    }
+    auto existed = [&](HWND hwnd) {
+        return std::any_of(before.begin(), before.end(),
+                           [&](const TabInfo& t) { return t.hwnd == hwnd; });
+    };
+
+    DWORD_PTR result = 0;
+    if (!SendMessageTimeoutW(hwndTabStrip, WM_COMMAND, 0xA21B, 0,
+                              SMTO_ABORTIFHUNG, 1000, &result)) return false;
+
+    HWND newTab = nullptr;
+    std::wstring observedPath;
+    ULONGLONG deadline = GetTickCount64() + 3000;
+    while (g_bRunning && GetTickCount64() < deadline && !newTab) {
+        auto after = GetCurrentTabs(&valid);
+        if (valid) {
+            for (const auto& t : after) {
+                if (!existed(t.hwnd) && GetAncestor(t.hwnd, GA_ROOT) == hwndExplorer) {
+                    if (newTab && newTab != t.hwnd) return false;
+                    newTab = t.hwnd;
+                    observedPath = t.path;
+                }
+            }
+        }
+        if (!newTab) Sleep(50);
+    }
+    if (!newTab) return false;
+    // If the new tab is already at the destination, no navigation is needed.
+    if (SameLocation(path, observedPath)) return true;
+    // A default This PC view is only a temporary step in restoring another
+    // location. Never add that placeholder to closed history if it vanishes.
+    if (!IsThisPCPath(path) && (observedPath.empty() || IsThisPCPath(observedPath))) {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        g_restorePlaceholders.insert(newTab);
+    }
+
+    return NavigateTab(hwndExplorer, newTab, path);
+}
+
 // ---------------------------------------------------------------------------
 // Reopen one tab from the undo stack — must NOT be called from inside
 // LowLevelKeyboardProc. Called from the dedicated restore thread instead.
 // ---------------------------------------------------------------------------
 
+static HWND OpenNewExplorerWindow(const std::wstring& path) {
+    bool valid=false;
+    auto before=GetCurrentTabs(&valid);
+    if (!valid) return nullptr;
+    std::set<HWND> roots;
+    for (const auto& t:before) roots.insert(t.root);
+    // Explicit /n asks the shell for a separate Explorer window. Confirm its
+    // identity and destination before opening any additional tabs in it.
+    if (path.find(L'"')!=std::wstring::npos) return nullptr;
+    std::wstring args=L"/n,\"" + (IsThisPCPath(path)?std::wstring(L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"):path) + L"\"";
+    wchar_t windowsDir[MAX_PATH]{};
+    UINT length=GetWindowsDirectoryW(windowsDir,ARRAYSIZE(windowsDir));
+    if (!length || length>=ARRAYSIZE(windowsDir)) return nullptr;
+    std::wstring executable=std::wstring(windowsDir)+L"\\explorer.exe";
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",executable.c_str(),args.c_str(),nullptr,SW_SHOWNORMAL))<=32) return nullptr;
+    ULONGLONG deadline=GetTickCount64()+6000;
+    while (g_bRunning && GetTickCount64()<deadline) {
+        auto tabs=GetCurrentTabs(&valid);
+        if (valid) {
+            HWND found=nullptr;
+            for (const auto& t:tabs) if (!roots.count(t.root) && SameLocation(t.path,path)) {
+                if (found && found!=t.root) return nullptr;
+                found=t.root;
+            }
+            if (found) return found;
+        }
+        Sleep(75);
+    }
+    return nullptr;
+}
+
+// Return only paths that failed, so a partial restore never reopens tabs that
+// were already confirmed. Each group uses its own new window.
+static Paths RestoreWindowPaths(Paths paths, HWND reuse = nullptr, HWND reuseTab = nullptr) {
+    if (!g_allowDuplicateTabs) paths=UniquePaths(paths);
+    if (paths.empty()) return {};
+    HWND root=reuse;
+    if (reuse && reuseTab) {
+        bool valid=false;
+        auto current=GetCurrentTabs(&valid);
+        bool same=valid && std::any_of(current.begin(),current.end(),[&](const auto& t){ return t.hwnd==reuseTab && SameLocation(t.path,paths.front()); });
+        if (!same && !NavigateTab(reuse,reuseTab,paths.front())) return paths;
+    } else {
+        root=OpenNewExplorerWindow(paths.front());
+        if (!root) return paths;
+    }
+    Paths failed;
+    for (size_t i=1;i<paths.size();++i) {
+        if (!g_bRunning || !IsWindow(root)) { failed.insert(failed.end(),paths.begin()+i,paths.end()); break; }
+        if (!OpenAsTab(root,paths[i])) { failed.insert(failed.end(),paths.begin()+i,paths.end()); break; }
+    }
+    return failed;
+}
+
 static bool RestoreHistoryEntry(uint64_t id, HWND target) {
     HistoryEntry entry;
     {
         std::lock_guard<std::mutex> lk(g_mutex);
-        auto it = std::find_if(g_closedTabStack.begin(), g_closedTabStack.end(),
-            [&](const HistoryEntry& item) { return item.id == id; });
-        if (it == g_closedTabStack.end()) return true; // already consumed or trimmed
-        entry = *it;
+        auto it=std::find_if(g_closedTabStack.begin(),g_closedTabStack.end(),[&](const auto& e){return e.id==id;});
+        if (it==g_closedTabStack.end()) return true;
+        entry=*it;
     }
-    if (!target || !IsWindow(target) || !OpenAsTab(target, entry.path)) {
-        Wh_Log(L"History: restore not confirmed; entry retained.");
-        return false;
-    }
+    Paths failed;
+    if (entry.window) failed=RestoreWindowPaths(entry.paths);
+    else if (!target || !IsWindow(target) || !OpenAsTab(target,entry.paths.front())) failed=entry.paths;
+    bool complete=failed.empty();
     {
         std::lock_guard<std::mutex> lk(g_mutex);
-        auto it = std::find_if(g_closedTabStack.begin(), g_closedTabStack.end(),
-            [&](const HistoryEntry& item) { return item.id == entry.id; });
-        if (it != g_closedTabStack.end()) {
-            g_closedTabStack.erase(it);
+        auto it=std::find_if(g_closedTabStack.begin(),g_closedTabStack.end(),[&](const auto& e){return e.id==id;});
+        if (it!=g_closedTabStack.end()) {
+            if (failed.empty()) g_closedTabStack.erase(it);
+            else {
+                Paths remaining;
+                for (const auto& path:it->paths) {
+                    auto match=std::find_if(failed.begin(),failed.end(),[&](const auto& p){return SameLocation(p,path);});
+                    if (match!=failed.end()) { remaining.push_back(path); failed.erase(match); }
+                }
+                if (remaining.empty()) g_closedTabStack.erase(it);
+                else it->paths=std::move(remaining);
+            }
             SaveHistoryLocked();
         }
     }
-    return true;
+    if (!complete) Wh_Log(L"History: incomplete restore; remaining tabs retained.");
+    return complete;
 }
+
 
 static void RestoreRequestedTabs(HWND target, bool all) {
     std::vector<uint64_t> ids;
@@ -797,6 +969,19 @@ static std::wstring FolderName(const std::wstring& path) {
     return path.substr(separator+1, end-separator-1);
 }
 
+static std::wstring EntryTitle(const HistoryEntry& entry) {
+    return entry.window ? L"Explorer window ("+std::to_wstring(entry.paths.size())+L" tabs)" : FolderName(entry.paths.front());
+}
+static std::wstring EntryDetails(const HistoryEntry& entry) {
+    if (!entry.window) return IsThisPCPath(entry.paths.front()) ? L"File Explorer location" : entry.paths.front();
+    std::wstring names;
+    for (const auto& path:entry.paths) {
+        if (!names.empty()) names += L"  \u00b7  ";
+        names += FolderName(path);
+    }
+    return names;
+}
+
 static void LayoutPicker(HWND hwnd) {
     if (!g_pickerSearch || !g_pickerList || !g_pickerStatus ||
         !g_pickerClear || !g_pickerRestoreAll || !g_pickerClose) return;
@@ -839,19 +1024,19 @@ static void PopulatePicker() {
     g_pressedId = 0;
     g_hoverRemove = false;
     for (auto it=entries.rbegin(); it!=entries.rend(); ++it) {
-        if (length && !StrStrIW(it->path.c_str(), filter.data()) &&
-            !StrStrIW(FolderName(it->path).c_str(), filter.data())) continue;
+        if (length && !StrStrIW(EntryTitle(*it).c_str(),filter.data()) &&
+            !std::any_of(it->paths.begin(),it->paths.end(),[&](const auto& p){return StrStrIW(p.c_str(),filter.data()) || StrStrIW(FolderName(p).c_str(),filter.data());})) continue;
         g_pickerRows.push_back(*it);
         LRESULT row = SendMessageW(g_pickerList, LB_ADDSTRING, 0,
-                                   reinterpret_cast<LPARAM>(it->path.c_str()));
+                                   reinterpret_cast<LPARAM>(EntryTitle(*it).c_str()));
         if (row < 0) g_pickerRows.pop_back();
     }
     if (!g_pickerRows.empty()) SendMessageW(g_pickerList, LB_SETCURSEL, 0, 0);
     SendMessageW(g_pickerList, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(g_pickerList, nullptr, TRUE);
     std::wstring status;
-    if (length) status = std::to_wstring(g_pickerRows.size()) + L" of ";
-    status += std::to_wstring(entries.size()) + (entries.size()==1 ? L" closed tab" : L" closed tabs");
+    if (length) status = std::to_wstring(g_pickerRows.size()) + L" matches / ";
+    status += std::to_wstring(HistoryTabCount(entries)) + L" tabs \u00b7 " + std::to_wstring(entries.size()) + L" items";
     status += L"  \u00b7  limit " + std::to_wstring(limit);
     SetWindowTextW(g_pickerStatus, status.c_str());
     RedrawWindow(g_pickerStatus, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
@@ -1056,13 +1241,18 @@ static void DrawPickerRow(const DRAWITEMSTRUCT& item) {
         RoundPickerRect(item.hDC,tile,fill,fill,PickerPx(10));
     }
     int icon=PickerPx(24);
-    if(g_folderIcon) DrawIconEx(item.hDC,r.left+PickerPx(9),
+    if (entry.window) {
+        RECT windowIcon{r.left+PickerPx(8),(r.top+r.bottom-icon)/2+PickerPx(2),r.left+PickerPx(34),(r.top+r.bottom+icon)/2-PickerPx(2)};
+        RoundPickerRect(item.hDC,windowIcon,g_searchBg,g_muted,PickerPx(4));
+        RECT line{windowIcon.left+PickerPx(2),windowIcon.top+PickerPx(6),windowIcon.right-PickerPx(2),windowIcon.top+PickerPx(7)};
+        FillPickerRect(item.hDC,line,g_muted);
+    } else if(g_folderIcon) DrawIconEx(item.hDC,r.left+PickerPx(9),
         (r.top+r.bottom-icon)/2,g_folderIcon,icon,icon,0,nullptr,DI_NORMAL);
     RECT title{r.left+PickerPx(42),r.top+PickerPx(7),r.right-PickerPx(42),r.top+PickerPx(27)};
     RECT path{title.left,r.top+PickerPx(28),title.right,r.bottom-PickerPx(5)};
-    PickerText(item.hDC,FolderName(entry.path),title,g_pickerFont,
+    PickerText(item.hDC,EntryTitle(entry),title,g_pickerFont,
                selected?g_selectedText:g_text,DT_SINGLELINE|DT_END_ELLIPSIS|DT_VCENTER);
-    PickerText(item.hDC,IsThisPCPath(entry.path) ? std::wstring(L"File Explorer location") : entry.path,path,g_pickerSmallFont,
+    PickerText(item.hDC,EntryDetails(entry),path,g_pickerSmallFont,
                selected?g_selectedText:g_muted,DT_SINGLELINE|DT_PATH_ELLIPSIS|DT_VCENTER);
     RECT remove{r.right-PickerPx(36),r.top+PickerPx(10),r.right-PickerPx(4),r.bottom-PickerPx(10)};
     if(hover && g_hoverRemove)
@@ -1263,6 +1453,111 @@ static void ShowHistoryPicker(HWND target) {
 // Runs OpenAsTab (COM + SendMessage + wait loop) safely off the hook.
 // ---------------------------------------------------------------------------
 
+static Windows GroupOpenTabs(const std::vector<TabInfo>& tabs) {
+    std::vector<HWND> roots;
+    Windows windows;
+    for (const auto& t:tabs) {
+        if (t.path.empty()) continue;
+        auto it=std::find(roots.begin(),roots.end(),t.root);
+        if (it==roots.end()) { roots.push_back(t.root); windows.push_back({t.path}); }
+        else windows[it-roots.begin()].push_back(t.path);
+    }
+    return windows;
+}
+
+static bool SamePaths(const Paths& a, const Paths& b) {
+    if (a.size()!=b.size()) return false;
+    for (size_t i=0;i<a.size();++i) if (!SameLocation(a[i],b[i])) return false;
+    return true;
+}
+
+static bool SameWindowLocations(const Paths& a, const Paths& b) {
+    if (a.size()!=b.size()) return false;
+    auto remaining=b;
+    for (const auto& path:a) {
+        auto it=std::find_if(remaining.begin(),remaining.end(),[&](const auto& p){return SameLocation(path,p);});
+        if (it==remaining.end()) return false;
+        remaining.erase(it);
+    }
+    return remaining.empty();
+}
+
+static void RestoreSavedSession(HWND target) {
+    Windows windows;
+    bool lastClosed;
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        windows=g_sessionWindows;
+        lastClosed=g_sessionLastClosed;
+    }
+    if (!g_continueSession || !g_bRunning || g_endingSession || windows.empty()) return;
+    // Allow the initial window and Windows' own restoration to settle briefly.
+    // This is on the restore worker, not the keyboard or polling thread.
+    Sleep(700);
+    if (!g_continueSession || !g_bRunning || g_endingSession) return;
+    bool valid=false;
+    auto existing=GetCurrentTabs(&valid);
+    for (int retry=0;retry<10 && g_bRunning && (!valid || existing.empty());++retry) { Sleep(100); existing=GetCurrentTabs(&valid); }
+    if (!valid || existing.empty()) return;
+    g_lastAutoRestoreTick=GetTickCount64();
+    // Respect native Explorer restoration if it has already created windows.
+    // Match groups one-to-one, including identical groups in different windows.
+    auto existingGroups=GroupOpenTabs(existing);
+    std::vector<bool> matched(existingGroups.size(),false);
+    bool reuseDefault=existing.size()==1 && existing.front().root==target &&
+        (existing.front().path.empty() || IsThisPCPath(existing.front().path));
+    if (reuseDefault && !existing.front().path.empty()) {
+        for (const auto& paths:windows) {
+            auto normalized=g_allowDuplicateTabs?paths:UniquePaths(paths);
+            if (SameWindowLocations(normalized,Paths{existing.front().path})) { reuseDefault=false; break; }
+        }
+    }
+    Windows failures;
+    for (auto paths:windows) {
+        if (!g_bRunning || g_endingSession) return; // leave saved snapshot intact
+        if (!g_allowDuplicateTabs) paths=UniquePaths(paths);
+        bool alreadyOpen=false;
+        for (size_t i=0;i<existingGroups.size();++i) {
+            if (!matched[i] && SameWindowLocations(paths,existingGroups[i])) {
+                matched[i]=true;
+                alreadyOpen=true;
+                if (reuseDefault) reuseDefault=false;
+                break;
+            }
+        }
+        if (alreadyOpen) continue;
+        Paths failed;
+        if (reuseDefault && IsWindow(target)) {
+            reuseDefault=false;
+            failed=RestoreWindowPaths(paths,target,existing.front().hwnd);
+        } else failed=RestoreWindowPaths(paths);
+        if (!failed.empty()) failures.push_back(std::move(failed));
+    }
+    if (!g_bRunning || g_endingSession) return;
+    std::lock_guard<std::mutex> lk(g_mutex);
+    // A normal last-window close remains an undo action if auto-restore is
+    // disabled. When it is restored automatically, consume that same action
+    // (not unrelated historical windows). A crashed live session was never
+    // added to closed history, so there is nothing to consume in that case.
+    if (lastClosed && windows.size()==1 && !g_closedTabStack.empty()) {
+        auto& last=g_closedTabStack.back();
+        auto expected=g_allowDuplicateTabs ? windows.front() : UniquePaths(windows.front());
+        if (expected.size()>g_historyLimit) expected.resize(g_historyLimit);
+        if (last.window && SamePaths(last.paths,expected)) g_closedTabStack.pop_back();
+    }
+    // Keep unreachable folders recoverable in the picker rather than retrying
+    // the same broken session forever at each startup.
+    for (auto& failed:failures) RememberClosedLocked(std::move(failed),true);
+    TrimHistoryLocked();
+    SaveHistoryLocked();
+}
+
+static LRESULT CALLBACK SessionGuardProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
+    if (msg==WM_QUERYENDSESSION) { g_endingSession=true; return TRUE; }
+    if (msg==WM_ENDSESSION) { g_endingSession=wp!=0; return 0; }
+    return DefWindowProcW(hwnd,msg,wp,lp);
+}
+
 static DWORD WINAPI RestoreThread(LPVOID) {
     HRESULT hr = CoInitializeEx(nullptr,
                                 COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -1273,7 +1568,23 @@ static DWORD WINAPI RestoreThread(LPVOID) {
     MSG msg;
     // Ensure PostThreadMessage can be used as soon as this worker starts.
     PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+    // Hidden top-level window receives Windows logoff/shutdown notifications.
+    // Do not convert shutdown-related window teardown into manual closures.
+    const wchar_t guardClass[]=L"ExplorerPersistentTabHistorySessionGuard";
+    WNDCLASSW guard{};
+    guard.lpfnWndProc=SessionGuardProc;
+    guard.hInstance=GetModuleHandleW(nullptr);
+    guard.lpszClassName=guardClass;
+    RegisterClassW(&guard);
+    HWND guardWindow=CreateWindowExW(WS_EX_TOOLWINDOW,guardClass,L"",WS_POPUP,0,0,0,0,nullptr,nullptr,guard.hInstance,nullptr);
     while (g_bRunning && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!msg.hwnd && msg.message == MSG_RESTORE_SESSION) {
+            RefreshSettings();
+            RestoreSavedSession(reinterpret_cast<HWND>(msg.lParam));
+            g_reseedTabs=true;
+            g_sessionRestorePending=false;
+            continue;
+        }
         if (!msg.hwnd && msg.message == MSG_RESTORE) {
             RefreshSettings();
             // 1 is the flyout's explicit Restore all button; 0 and 2 are
@@ -1315,6 +1626,8 @@ static DWORD WINAPI RestoreThread(LPVOID) {
     }
     if (g_pickerWindow) DestroyWindow(g_pickerWindow);
     UnregisterClassW(PICKER_CLASS, GetModuleHandleW(nullptr));
+    if (guardWindow) DestroyWindow(guardWindow);
+    UnregisterClassW(guardClass,guard.hInstance);
 
     CoUninitialize();
     return 0;
@@ -1366,6 +1679,13 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lP
 
 static void CALLBACK ForegroundEventProc(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
 
+static void CALLBACK DestroyEventProc(HWINEVENTHOOK,DWORD,HWND hwnd,LONG object,LONG child,DWORD,DWORD) {
+    if (!hwnd || object!=OBJID_WINDOW || child!=CHILDID_SELF) return;
+    std::lock_guard<std::mutex> lk(g_mutex);
+    if (std::any_of(g_knownTabs.begin(),g_knownTabs.end(),[&](const auto& t){return t.root==hwnd || t.hwnd==hwnd;}))
+        g_destroyOrder[hwnd]=++g_destroySequence;
+}
+
 static DWORD WINAPI HookThread(LPVOID) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 
@@ -1392,12 +1712,14 @@ static DWORD WINAPI HookThread(LPVOID) {
         nullptr, ForegroundEventProc,
         0, 0, WINEVENT_OUTOFCONTEXT);
 
+    g_hDestroyHook=SetWinEventHook(EVENT_OBJECT_DESTROY,EVENT_OBJECT_DESTROY,nullptr,DestroyEventProc,0,0,WINEVENT_OUTOFCONTEXT);
     MSG msg;
     while (g_bRunning && GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
+    if (g_hDestroyHook) { UnhookWinEvent(g_hDestroyHook); g_hDestroyHook=nullptr; }
     if (g_hForegroundHook) {
         UnhookWinEvent(g_hForegroundHook);
         g_hForegroundHook = nullptr;
@@ -1435,51 +1757,120 @@ static DWORD WINAPI PollThread(LPVOID) {
         return 1;
     }
 
-    bool seeded = false;
+    bool seeded=false;
+    bool armed=false;
+    DWORD lastShellProcess=0;
+    std::set<HWND> deferredRoots;
     while (g_bRunning) {
-        // Settings fallback piggybacks on the existing 750/1500 ms loop.
         RefreshSettings();
-        // Slower scans in the background still detect closing the final window,
-        // which immediately moves focus away from Explorer.
-        bool valid = false;
-        auto currentVec = GetCurrentTabs(&valid);
+        if (g_sessionRestorePending || g_endingSession) { Sleep(250); continue; }
+        DWORD shellProcess=0;
+        HWND desktop=GetShellWindow();
+        if (desktop) GetWindowThreadProcessId(desktop,&shellProcess);
+        // During a shell crash/restart COM can report zero windows. Preserve
+        // the last live snapshot and don't mistake the disappearance for undo.
+        if (!shellProcess) { Sleep(250); continue; }
+        bool shellRestarted=lastShellProcess && lastShellProcess!=shellProcess;
+        bool valid=false;
+        auto current=GetCurrentTabs(&valid);
         if (valid) {
-            std::map<HWND, std::wstring> currentMap;
-            for (const auto& t : currentVec) currentMap[t.hwnd] = t.path;
-
             std::lock_guard<std::mutex> lk(g_mutex);
-            bool changed = false;
-            if (seeded) {
-                for (const auto& kv : g_knownTabs) {
-                    if (currentMap.find(kv.first) != currentMap.end()) continue;
-                    // A transient COM failure or view transition is not a closure.
-                    // Keep tracking the HWND until it is really gone.
-                    if (IsWindow(kv.first)) {
-                        currentMap.emplace(kv);
+            if (g_endingSession) continue;
+            lastShellProcess=shellProcess;
+            if (shellRestarted) {
+                g_knownTabs.clear();
+                g_destroyOrder.clear();
+                g_restorePlaceholders.clear();
+                deferredRoots.clear();
+                // A rapid second crash after restoration should not loop.
+                auto lastRestore=g_lastAutoRestoreTick.load();
+                armed=!lastRestore || GetTickCount64()-lastRestore>15000;
+                seeded=true;
+            }
+            // Carry forward paths for views still loading and existing HWNDs
+            // omitted by a transient COM scan. Do not overwrite known paths
+            // with empty transitional views.
+            if (g_reseedTabs.exchange(false)) {
+                g_knownTabs.clear();
+                g_destroyOrder.clear();
+                if (!shellRestarted) armed=false;
+                deferredRoots.clear();
+                seeded=true;
+            }
+            for (auto& t:current) {
+                auto old=std::find_if(g_knownTabs.begin(),g_knownTabs.end(),[&](const auto& p){return p.hwnd==t.hwnd && p.root==t.root;});
+                if (t.path.empty() && old!=g_knownTabs.end()) t.path=old->path;
+            }
+            for (const auto& old:g_knownTabs) {
+                if (IsWindow(old.hwnd) && IsWindow(old.root) &&
+                    std::none_of(current.begin(),current.end(),[&](const auto& t){return t.hwnd==old.hwnd;})) current.push_back(old);
+            }
+            // A whole window may be tearing down its tab children before its
+            // root HWND disappears. Defer this ambiguous state for one scan.
+            std::set<HWND> nextDeferred;
+            for (const auto& old:g_knownTabs) {
+                if (!IsWindow(old.root) || deferredRoots.count(old.root)) continue;
+                if (std::none_of(current.begin(),current.end(),[&](const auto& t){return t.root==old.root;})) nextDeferred.insert(old.root);
+            }
+            for (const auto& old:g_knownTabs) if (nextDeferred.count(old.root)) current.push_back(old);
+            deferredRoots=std::move(nextDeferred);
+            if (!seeded) {
+                // Don't inject a historical session into windows already open
+                // when the mod is enabled/recompiled. Arm for the next launch.
+                armed=current.empty();
+                seeded=true;
+            }
+            if (armed && !current.empty()) {
+                auto lastRestore=g_lastAutoRestoreTick.load();
+                if (g_continueSession && !g_sessionWindows.empty() && (!lastRestore || GetTickCount64()-lastRestore>15000 || g_sessionLastClosed)) {
+                    HWND target=current.front().root;
+                    g_sessionRestorePending=true;
+                    if (PostThreadMessageW(g_dwRestoreThreadId,MSG_RESTORE_SESSION,0,reinterpret_cast<LPARAM>(target))) {
+                        armed=false;
                         continue;
                     }
-                    const bool placeholder = g_restorePlaceholders.erase(kv.first) != 0;
-                    if (!kv.second.empty() && !(placeholder && IsThisPCPath(kv.second))) {
-                        RememberClosedLocationLocked(kv.second);
-                        changed = true;
-                    }
+                    g_sessionRestorePending=false;
                 }
+                armed=false;
             }
-            // Once a placeholder reaches a real filesystem destination, it
-            // behaves like any other tracked tab. Also discard markers for
-            // handles that disappeared before a poll could observe them.
-            for (auto it=g_restorePlaceholders.begin(); it!=g_restorePlaceholders.end();) {
-                auto tab=currentMap.find(*it);
-                if ((tab==currentMap.end() && !IsWindow(*it)) ||
-                    (tab!=currentMap.end() && !tab->second.empty() && !IsThisPCPath(tab->second)))
-                    it=g_restorePlaceholders.erase(it);
+            struct Closure { HWND root; Paths paths; bool window; uint64_t order; };
+            std::vector<Closure> closures;
+            auto orderOf=[&](HWND hwnd){ auto it=g_destroyOrder.find(hwnd);return it==g_destroyOrder.end()?uint64_t(0):it->second; };
+            for (const auto& old:g_knownTabs) {
+                if (std::any_of(current.begin(),current.end(),[&](const auto& t){return t.hwnd==old.hwnd;})) continue;
+                bool placeholder=g_restorePlaceholders.erase(old.hwnd)!=0;
+                if (old.path.empty() || (placeholder && IsThisPCPath(old.path))) continue;
+                bool closedWindow=!IsWindow(old.root);
+                if (closedWindow) {
+                    auto found=std::find_if(closures.begin(),closures.end(),[&](const auto& c){return c.window && c.root==old.root;});
+                    if (found!=closures.end()) { found->paths.push_back(old.path); continue; }
+                }
+                closures.push_back({old.root,{old.path},closedWindow,orderOf(closedWindow?old.root:old.hwnd)});
+            }
+            std::stable_sort(closures.begin(),closures.end(),[](const auto& a,const auto& b){return a.order<b.order;});
+            for (auto& c:closures) RememberClosedLocked(c.paths,c.window);
+            if (!closures.empty()) { TrimHistoryLocked(); SaveHistoryLocked(); }
+            for (auto it=g_restorePlaceholders.begin();it!=g_restorePlaceholders.end();) {
+                auto tab=std::find_if(current.begin(),current.end(),[&](const auto& t){return t.hwnd==*it;});
+                if ((tab==current.end() && !IsWindow(*it)) || (tab!=current.end() && !tab->path.empty() && !IsThisPCPath(tab->path))) it=g_restorePlaceholders.erase(it);
+                else { if (tab!=current.end()) tab->path.clear(); ++it; }
+            }
+            if (current.empty()) {
+                // Chrome-style: sequential manual window closures leave only
+                // the final window in the next startup session. Earlier windows
+                // remain available through Ctrl+Shift+T / picker.
+                if (!closures.empty() && closures.back().window) SaveSessionLocked(Windows{closures.back().paths},true);
+                armed=true;
+            } else {
+                auto windows=GroupOpenTabs(current);
+                // A real tab must be observed; otherwise preserve the last
+                // nonempty checkpoint rather than persisting an unloaded view.
+                if (!windows.empty()) SaveSessionLocked(windows,false);
+            }
+            g_knownTabs=std::move(current);
+            for (auto it=g_destroyOrder.begin();it!=g_destroyOrder.end();) {
+                if (std::none_of(g_knownTabs.begin(),g_knownTabs.end(),[&](const auto& t){return t.hwnd==it->first || t.root==it->first;})) it=g_destroyOrder.erase(it);
                 else ++it;
-            }
-            g_knownTabs = std::move(currentMap);
-            seeded = true;
-            if (changed) {
-                TrimHistoryLocked();
-                SaveHistoryLocked();
             }
         }
         Sleep(g_bExplorerForeground ? 750 : 1500);
@@ -1709,3 +2100,4 @@ void Wh_ModUninit() {
     WhTool_ModUninit();
     ExitProcess(0);
 }
+
