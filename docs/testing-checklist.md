@@ -116,3 +116,18 @@ For first validation, keep Continue where you left off and Restore all closed ta
 - [ ] Verify the local JSON files are valid and the closed history remains independent from the open session. Do not share private paths.
 
 Known: very rapid events can escape polling, exact visual order and selected tab are best effort/not restored, and Windows shell-specific behavior must be verified locally. Session restoration uses a short repeat-crash guard.
+
+
+### v0.5.1: context-aware Explorer tabs picker
+
+- [ ] Open two windows with distinct folder tabs. Press Ctrl+Shift+Y in the first window: only the second open window appears in the Other open windows section, with all its observed folder names and a tab count. Previously closed history appears separately below.
+- [ ] Switch to the second window and open the picker: the first window now appears instead. With no other open window, only closed history appears.
+- [ ] Click the open window row (or its arrow): focus shifts to the existing Explorer window without creating, closing or restoring tabs. Test a minimized and maximized window.
+- [ ] Search by a folder name/path in another window and in closed history; matching groups remain visible. Test no matches.
+- [ ] Click X or Delete on a closed history row, including after filtering and scrolling; only that entry is removed. Delete on an open window row and clicks on section headers do nothing.
+- [ ] Restore all and Clear history still act on closed history only. They are disabled when closed history is empty, even when other windows are open.
+- [ ] Test keyboard Up/Down/Home/End, Enter, Escape and click-outside dismissal, light/dark mode, different scaling, and a window with more than four tabs (continuation rows).
+- [ ] Close a window, wait for tracking, and verify its group appears under Recently closed instead of Other open windows. Clicking it creates a separate window.
+- [ ] Confirm the original v0.5.0 restoration/session tests still pass.
+
+Other open windows are enumerated when the picker opens. A partially unavailable virtual location may display as Unknown location; Windows controls the actual foreground activation. 
