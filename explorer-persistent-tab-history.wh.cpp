@@ -1,13 +1,13 @@
 // ==WindhawkMod==
 // @id              explorer-persistent-tab-history
 // @name            Explorer Persistent Tab History
-// @description     Reopens closed Explorer tabs with persistent local history
-// @version         0.2.0
+// @description     Persistent closed-tab history, restore modes and a searchable history picker
+// @version         0.3.1
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak
 // @license         MIT
 // @include         explorer.exe
-// @compilerOptions -lshlwapi -lole32 -loleaut32 -lshell32 -luuid
+// @compilerOptions -lshlwapi -lole32 -loleaut32 -lshell32 -luuid -lgdi32
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -15,8 +15,15 @@
 # Explorer Persistent Tab History
 
 Press Ctrl+Shift+T in an active File Explorer window to reopen the last
-closed filesystem tab. History is saved locally and survives restarting
-Explorer or Windows. The configurable history limit defaults to 100.
+closed filesystem tab, or enable Restore all closed tabs in Settings
+to reopen the entire saved history from oldest to newest.
+
+Press Ctrl+Shift+Y to open a searchable Recently closed tabs picker beside
+the current Explorer window. Select a folder and choose Open tab, or
+double-click it, to restore that individual entry.
+
+History is saved locally and survives restarting Explorer or Windows.
+The configurable history limit defaults to 100.
 
 History file: %LOCALAPPDATA%\ExplorerTabHistory\history.json
 
@@ -30,6 +37,9 @@ Disable the original mod before enabling this one.
 - historyLimit: 100
   $name: Maximum closed tabs
   $description: Number of closed tabs retained (1 to 1000).
+- restoreAll: false
+  $name: Restore all closed tabs
+  $description: Ctrl+Shift+T reopens all saved tabs instead of just the most recently closed one.
 */
 // ==/WindhawkModSettings==
 
@@ -74,6 +84,11 @@ struct HistoryEntry {
 static std::vector<HistoryEntry> g_closedTabStack;
 static uint64_t g_nextHistoryId = 1;
 static size_t g_historyLimit = 100;
+static std::atomic_bool g_restoreAll{false};
+static std::atomic_bool g_restoreAllPending{false};
+static constexpr UINT MSG_RESTORE = WM_APP + 1;
+static constexpr UINT MSG_HISTORY_PICKER = WM_APP + 2;
+static constexpr UINT MSG_RESTORE_SELECTED = WM_APP + 3;
 static std::wstring g_historyFile;
 static bool g_historyWritable = false;
 static constexpr DWORD MAX_HISTORY_FILE_BYTES = 4 * 1024 * 1024;
@@ -228,6 +243,7 @@ static bool SaveHistoryLocked() {
 
 static void LoadHistoryLocked() {
     g_historyLimit = ReadHistoryLimit();
+    g_restoreAll = Wh_GetIntSetting(L"restoreAll") != 0;
     PWSTR local = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local)) ||
         !local) {
@@ -368,27 +384,6 @@ static std::vector<TabInfo> GetCurrentTabs(bool* valid = nullptr) {
 }
 
 // ---------------------------------------------------------------------------
-// Find the primary (foreground or first available) Explorer HWND.
-// Returns NULL if no Explorer window is open.
-// ---------------------------------------------------------------------------
-
-static HWND GetPrimaryExplorerHwnd() {
-    // Prefer the foreground window if it's Explorer
-    HWND hwndFg = GetForegroundWindow();
-    if (hwndFg) {
-        wchar_t cls[64] = {};
-        GetClassNameW(hwndFg, cls, ARRAYSIZE(cls));
-        if (lstrcmpW(cls, L"CabinetWClass") == 0) {
-            return hwndFg;
-        }
-    }
-
-    // Otherwise find the first Explorer window
-    HWND hwnd = FindWindowW(L"CabinetWClass", nullptr);
-    return hwnd; // NULL if none
-}
-
-// ---------------------------------------------------------------------------
 // Open a path as a new tab in the given Explorer window.
 // Uses the same undocumented message the Explorer Tab Utility / AHK scripts
 // use: WM_COMMAND 0xA21B opens a new tab, then we navigate it to the path.
@@ -498,18 +493,18 @@ static bool OpenAsTab(HWND hwndExplorer, const std::wstring& path) {
 // LowLevelKeyboardProc. Called from the dedicated restore thread instead.
 // ---------------------------------------------------------------------------
 
-static void ReopenLastClosedTab() {
+static bool RestoreHistoryEntry(uint64_t id, HWND target) {
     HistoryEntry entry;
     {
         std::lock_guard<std::mutex> lk(g_mutex);
-        if (g_closedTabStack.empty()) return;
-        entry = g_closedTabStack.back();
+        auto it = std::find_if(g_closedTabStack.begin(), g_closedTabStack.end(),
+            [&](const HistoryEntry& item) { return item.id == id; });
+        if (it == g_closedTabStack.end()) return true; // already consumed or trimmed
+        entry = *it;
     }
-
-    HWND hwndTarget = GetPrimaryExplorerHwnd();
-    if (!hwndTarget || !OpenAsTab(hwndTarget, entry.path)) {
+    if (!target || !IsWindow(target) || !OpenAsTab(target, entry.path)) {
         Wh_Log(L"History: restore not confirmed; entry retained.");
-        return;
+        return false;
     }
     {
         std::lock_guard<std::mutex> lk(g_mutex);
@@ -520,6 +515,294 @@ static void ReopenLastClosedTab() {
             SaveHistoryLocked();
         }
     }
+    return true;
+}
+
+static void RestoreRequestedTabs(HWND target, bool all) {
+    std::vector<uint64_t> ids;
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        if (g_closedTabStack.empty()) return;
+        if (all) {
+            // Snapshot the batch oldest-first. A closure that occurs during
+            // restoration stays in history for the next request.
+            for (const auto& entry : g_closedTabStack) ids.push_back(entry.id);
+        } else {
+            ids.push_back(g_closedTabStack.back().id);
+        }
+    }
+    for (uint64_t id : ids) {
+        if (!g_bRunning || !IsWindow(target)) break;
+        // Stop on an unconfirmed restoration rather than risk a series of
+        // blank tabs. Failed and not-yet-restored entries remain available.
+        if (!RestoreHistoryEntry(id, target)) break;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recently closed tabs picker. Native tool window owned by the Explorer
+// window that invoked it; all controls run on the existing restore thread.
+// ---------------------------------------------------------------------------
+
+static constexpr wchar_t PICKER_CLASS[] = L"ExplorerPersistentTabHistoryPicker";
+static constexpr int ID_SEARCH = 101;
+static constexpr int ID_LIST = 102;
+static HWND g_pickerWindow = nullptr;
+static HWND g_pickerTarget = nullptr;
+static HWND g_pickerSearch = nullptr;
+static HWND g_pickerList = nullptr;
+static HWND g_pickerStatus = nullptr;
+static HWND g_pickerOpen = nullptr;
+static HWND g_pickerCancel = nullptr;
+static UINT g_pickerDpi = 96;
+static HFONT g_pickerFont = nullptr;
+static std::vector<uint64_t> g_pickerVisibleIds;
+static uint64_t g_selectedHistoryId = 0;
+static HWND g_selectedTarget = nullptr;
+
+static int PickerPx(int value) {
+    return MulDiv(value, static_cast<int>(g_pickerDpi), 96);
+}
+
+static void LayoutPicker(HWND hwnd) {
+    if (!g_pickerSearch || !g_pickerList || !g_pickerStatus ||
+        !g_pickerOpen || !g_pickerCancel) return;
+    RECT rect{};
+    GetClientRect(hwnd, &rect);
+    int pad = PickerPx(12);
+    int width = rect.right - rect.left;
+    int height = rect.bottom - rect.top;
+    int searchH = PickerPx(30);
+    int buttonH = PickerPx(30);
+    int buttonW = PickerPx(100);
+    int bottom = height - pad - buttonH;
+    int listTop = pad + searchH + pad;
+    int listHeight = bottom - pad - listTop;
+    if (listHeight < 1) listHeight = 1;
+    MoveWindow(g_pickerSearch, pad, pad, width - 2 * pad, searchH, TRUE);
+    MoveWindow(g_pickerList, pad, listTop, width - 2 * pad, listHeight, TRUE);
+    MoveWindow(g_pickerStatus, pad, bottom + PickerPx(6),
+               width - 4 * pad - 2 * buttonW, buttonH, TRUE);
+    MoveWindow(g_pickerOpen, width - 2 * pad - 2 * buttonW, bottom,
+               buttonW, buttonH, TRUE);
+    MoveWindow(g_pickerCancel, width - pad - buttonW, bottom,
+               buttonW, buttonH, TRUE);
+}
+
+static void UpdatePickerSelection() {
+    if (!g_pickerList || !g_pickerOpen) return;
+    LRESULT selected = SendMessageW(g_pickerList, LB_GETCURSEL, 0, 0);
+    EnableWindow(g_pickerOpen, selected != LB_ERR);
+}
+
+static void PopulatePicker() {
+    if (!g_pickerList || !g_pickerSearch) return;
+    int length = GetWindowTextLengthW(g_pickerSearch);
+    std::vector<wchar_t> filter(static_cast<size_t>(length) + 1, L'\0');
+    GetWindowTextW(g_pickerSearch, filter.data(), length + 1);
+    std::vector<HistoryEntry> entries;
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        entries = g_closedTabStack;
+    }
+    SendMessageW(g_pickerList, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(g_pickerList, LB_RESETCONTENT, 0, 0);
+    g_pickerVisibleIds.clear();
+    int maxWidth = 0;
+    HDC dc = GetDC(g_pickerList);
+    HGDIOBJ previousFont = nullptr;
+    if (dc && g_pickerFont) previousFont = SelectObject(dc, g_pickerFont);
+    for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+        if (length && !StrStrIW(it->path.c_str(), filter.data())) continue;
+        LRESULT row = SendMessageW(g_pickerList, LB_ADDSTRING, 0,
+                                  reinterpret_cast<LPARAM>(it->path.c_str()));
+        if (row < 0) continue;
+        g_pickerVisibleIds.push_back(it->id);
+        SIZE extent{};
+        if (dc && GetTextExtentPoint32W(dc, it->path.c_str(),
+                                        static_cast<int>(it->path.size()), &extent)) {
+            if (extent.cx > maxWidth) maxWidth = extent.cx;
+        }
+    }
+    if (dc) {
+        if (previousFont && previousFont != HGDI_ERROR) SelectObject(dc, previousFont);
+        ReleaseDC(g_pickerList, dc);
+    }
+    SendMessageW(g_pickerList, LB_SETHORIZONTALEXTENT,
+                 maxWidth + PickerPx(12), 0);
+    if (!g_pickerVisibleIds.empty()) SendMessageW(g_pickerList, LB_SETCURSEL, 0, 0);
+    SendMessageW(g_pickerList, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g_pickerList, nullptr, TRUE);
+    std::wstring status = std::to_wstring(g_pickerVisibleIds.size()) +
+                          L" of " + std::to_wstring(entries.size()) + L" closed tabs";
+    SetWindowTextW(g_pickerStatus, status.c_str());
+    UpdatePickerSelection();
+}
+
+static void OpenPickerSelection(HWND hwnd) {
+    if (!g_pickerList) return;
+    LRESULT selected = SendMessageW(g_pickerList, LB_GETCURSEL, 0, 0);
+    if (selected == LB_ERR || selected < 0 ||
+        static_cast<size_t>(selected) >= g_pickerVisibleIds.size()) return;
+    // Copy the selection before WM_DESTROY clears the picker controls.
+    g_selectedHistoryId = g_pickerVisibleIds[static_cast<size_t>(selected)];
+    g_selectedTarget = g_pickerTarget;
+    DestroyWindow(hwnd);
+    PostThreadMessageW(GetCurrentThreadId(), MSG_RESTORE_SELECTED, 0, 0);
+}
+
+static LRESULT CALLBACK PickerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_CREATE: {
+            HINSTANCE instance = GetModuleHandleW(nullptr);
+            auto add = [&](DWORD ex, const wchar_t* cls, const wchar_t* label,
+                           DWORD style, int id) -> HWND {
+                return CreateWindowExW(ex, cls, label, WS_CHILD | WS_VISIBLE | style,
+                    0, 0, 1, 1, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+                    instance, nullptr);
+            };
+            g_pickerSearch = add(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                 WS_TABSTOP | ES_AUTOHSCROLL, ID_SEARCH);
+            g_pickerList = add(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
+                               WS_TABSTOP | WS_VSCROLL | WS_HSCROLL |
+                               LBS_NOTIFY | LBS_NOINTEGRALHEIGHT, ID_LIST);
+            g_pickerStatus = add(0, L"STATIC", L"", SS_LEFT, 0);
+            g_pickerOpen = add(0, L"BUTTON", L"Open tab",
+                               WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK);
+            g_pickerCancel = add(0, L"BUTTON", L"Close",
+                                 WS_TABSTOP | BS_PUSHBUTTON, IDCANCEL);
+            if (!g_pickerSearch || !g_pickerList || !g_pickerStatus ||
+                !g_pickerOpen || !g_pickerCancel) return -1;
+            // EM_SETCUEBANNER: the edit control displays a search placeholder.
+            SendMessageW(g_pickerSearch, 0x1501, TRUE,
+                         reinterpret_cast<LPARAM>(L"Search closed folders..."));
+            LOGFONTW font{};
+            font.lfHeight = -PickerPx(13);
+            lstrcpynW(font.lfFaceName, L"Segoe UI", LF_FACESIZE);
+            g_pickerFont = CreateFontIndirectW(&font);
+            if (g_pickerFont) {
+                HWND controls[] = {g_pickerSearch, g_pickerList, g_pickerStatus,
+                                   g_pickerOpen, g_pickerCancel};
+                for (HWND control : controls)
+                    SendMessageW(control, WM_SETFONT,
+                                 reinterpret_cast<WPARAM>(g_pickerFont), TRUE);
+            }
+            return 0;
+        }
+        case WM_SIZE:
+            LayoutPicker(hwnd);
+            return 0;
+        case WM_GETMINMAXINFO: {
+            auto* limits = reinterpret_cast<MINMAXINFO*>(lParam);
+            limits->ptMinTrackSize.x = PickerPx(420);
+            limits->ptMinTrackSize.y = PickerPx(260);
+            return 0;
+        }
+        case DM_GETDEFID:
+            return MAKELRESULT(IDOK, DC_HASDEFID);
+        case DM_SETDEFID:
+            return TRUE;
+        case WM_COMMAND:
+            if (LOWORD(wParam) == ID_SEARCH && HIWORD(wParam) == EN_CHANGE) {
+                PopulatePicker();
+                return 0;
+            }
+            if (LOWORD(wParam) == ID_LIST && HIWORD(wParam) == LBN_SELCHANGE) {
+                UpdatePickerSelection();
+                return 0;
+            }
+            if (LOWORD(wParam) == IDOK ||
+                (LOWORD(wParam) == ID_LIST && HIWORD(wParam) == LBN_DBLCLK)) {
+                OpenPickerSelection(hwnd);
+                return 0;
+            }
+            if (LOWORD(wParam) == IDCANCEL) {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            break;
+        case WM_ACTIVATE:
+            // Child controls don't deactivate the top-level picker. Dismiss
+            // only when the picker itself loses activation to another window.
+            if (LOWORD(wParam) == WA_INACTIVE &&
+                g_pickerWindow == hwnd && IsWindowVisible(hwnd)) {
+                // Defer destruction until the activation transition finishes.
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+            break;
+        case WM_CLOSE:
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_NCDESTROY:
+            g_pickerWindow = nullptr;
+            g_pickerTarget = nullptr;
+            g_pickerSearch = g_pickerList = g_pickerStatus = nullptr;
+            g_pickerOpen = g_pickerCancel = nullptr;
+            g_pickerVisibleIds.clear();
+            if (g_pickerFont) {
+                DeleteObject(g_pickerFont);
+                g_pickerFont = nullptr;
+            }
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static void ShowHistoryPicker(HWND target) {
+    if (!target || !IsWindow(target)) return;
+    if (g_pickerWindow) DestroyWindow(g_pickerWindow);
+    HINSTANCE instance = GetModuleHandleW(nullptr);
+    WNDCLASSW windowClass{};
+    windowClass.lpfnWndProc = PickerWndProc;
+    windowClass.hInstance = instance;
+    windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    windowClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    windowClass.lpszClassName = PICKER_CLASS;
+    if (!RegisterClassW(&windowClass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        Wh_Log(L"History: could not register picker window.");
+        return;
+    }
+
+    using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+    auto getDpi = reinterpret_cast<GetDpiForWindowFn>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+    g_pickerDpi = getDpi ? getDpi(target) : 96;
+    if (!g_pickerDpi) g_pickerDpi = 96;
+    RECT anchor{};
+    GetWindowRect(target, &anchor);
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
+    if (!GetMonitorInfoW(MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST), &monitor))
+        monitor.rcWork = anchor;
+    int width = PickerPx(620);
+    int height = PickerPx(440);
+    int workWidth = monitor.rcWork.right - monitor.rcWork.left;
+    int workHeight = monitor.rcWork.bottom - monitor.rcWork.top;
+    if (width > workWidth) width = workWidth;
+    if (height > workHeight) height = workHeight;
+    int x = anchor.right - width - PickerPx(12);
+    int y = anchor.top + PickerPx(54);
+    if (x + width > monitor.rcWork.right) x = monitor.rcWork.right - width;
+    if (x < monitor.rcWork.left) x = monitor.rcWork.left;
+    if (y + height > monitor.rcWork.bottom) y = monitor.rcWork.bottom - height;
+    if (y < monitor.rcWork.top) y = monitor.rcWork.top;
+
+    g_pickerTarget = target;
+    HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_CONTROLPARENT,
+        PICKER_CLASS, L"Recently closed tabs",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
+        x, y, width, height, target, nullptr, instance, nullptr);
+    if (!hwnd) {
+        g_pickerTarget = nullptr;
+        Wh_Log(L"History: could not create picker window.");
+        return;
+    }
+    g_pickerWindow = hwnd;
+    LayoutPicker(hwnd);
+    PopulatePicker();
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
+    SetFocus(g_pickerSearch);
 }
 
 // ---------------------------------------------------------------------------
@@ -535,13 +818,36 @@ static DWORD WINAPI RestoreThread(LPVOID) {
     }
 
     MSG msg;
+    // Ensure PostThreadMessage can be used as soon as this worker starts.
+    PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
     while (g_bRunning && GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (msg.message == WM_APP) {
-            ReopenLastClosedTab();
+        if (!msg.hwnd && msg.message == MSG_RESTORE) {
+            bool all = msg.wParam != 0;
+            RestoreRequestedTabs(reinterpret_cast<HWND>(msg.lParam), all);
+            if (all) g_restoreAllPending = false;
+            continue;
         }
+        if (!msg.hwnd && msg.message == MSG_HISTORY_PICKER) {
+            ShowHistoryPicker(reinterpret_cast<HWND>(msg.lParam));
+            continue;
+        }
+        if (!msg.hwnd && msg.message == MSG_RESTORE_SELECTED) {
+            HWND target = g_selectedTarget;
+            uint64_t id = g_selectedHistoryId;
+            g_selectedTarget = nullptr;
+            g_selectedHistoryId = 0;
+            if (target && IsWindow(target)) {
+                SetForegroundWindow(target);
+                RestoreHistoryEntry(id, target);
+            }
+            continue;
+        }
+        if (g_pickerWindow && IsDialogMessageW(g_pickerWindow, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    if (g_pickerWindow) DestroyWindow(g_pickerWindow);
+    UnregisterClassW(PICKER_CLASS, GetModuleHandleW(nullptr));
 
     CoUninitialize();
     return 0;
@@ -566,15 +872,21 @@ static bool IsExplorerWindowForeground() {
 static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION && (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN)) {
         auto* kb = reinterpret_cast<KBDLLHOOKSTRUCT*>(lParam);
-        if (kb->vkCode == 'T') {
-            bool ctrl  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-            bool shift = (GetAsyncKeyState(VK_SHIFT)   & 0x8000) != 0;
-            bool alt   = (GetAsyncKeyState(VK_MENU)    & 0x8000) != 0;
-            if (ctrl && shift && !alt && IsExplorerWindowForeground()) {
-                if (g_dwRestoreThreadId) {
-                    PostThreadMessageW(g_dwRestoreThreadId, WM_APP, 0, 0);
+        if (kb->vkCode == 'T' || kb->vkCode == 'Y') {
+            bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+            bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+            bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+            if (ctrl && shift && !alt && IsExplorerWindowForeground() &&
+                g_dwRestoreThreadId) {
+                HWND target = GetForegroundWindow();
+                bool all = kb->vkCode == 'T' && g_restoreAll;
+                if (all && g_restoreAllPending.exchange(true)) return 1;
+                UINT message = kb->vkCode == 'T' ? MSG_RESTORE : MSG_HISTORY_PICKER;
+                if (PostThreadMessageW(g_dwRestoreThreadId, message,
+                                       all ? 1 : 0, reinterpret_cast<LPARAM>(target))) {
+                    return 1;
                 }
-                return 1; // suppress keystroke
+                if (all) g_restoreAllPending = false;
             }
         }
     }
@@ -908,6 +1220,7 @@ void Wh_ModSettingsChanged() {
     if (g_isToolModProcessLauncher) return;
     std::lock_guard<std::mutex> lk(g_mutex);
     g_historyLimit = ReadHistoryLimit();
+    g_restoreAll = Wh_GetIntSetting(L"restoreAll") != 0;
     size_t before = g_closedTabStack.size();
     TrimHistoryLocked();
     if (before != g_closedTabStack.size()) SaveHistoryLocked();
