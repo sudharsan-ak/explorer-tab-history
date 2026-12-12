@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.2 (development)
+
+- Reduce flyout width from 480 to 440 logical pixels and row height from 54 to 48; fit the height to one through six entries and shrink after deletion.
+- Record This PC as a stable Shell location and attempt native Shell restoration, with the same verified-location rule as filesystem tabs.
+- Display and search This PC by name without changing the history file format.
+- Correct singular history count wording.
+
 ## 0.4.1 (development)
 
 - Use actual list item rectangles and stable history IDs for pointer hit testing.

@@ -25,3 +25,7 @@ Recover closed File Explorer tabs with Ctrl+Shift+T even after all Explorer wind
 - No telemetry; history remains on the device.
 - Keep main stable; each feature has a PR and Windows testing before merge.
 - Exact ordering of very rapid or simultaneous closures may require improved tracking. Do not claim support until verified.
+
+## Open-session recovery design
+
+Persist a distinct `session.json` containing last known open tabs, updated when tabs open, close or navigate. Keep it separate from `history.json` (closed-tab undo history). Preserve the last valid snapshot during a crash or shutdown, distinguish clean closure from interrupted sessions where possible, and avoid duplicate or unintended automatic reopens. Clear history must not clear the live session. Session restoration remains a separate PR.

@@ -2,7 +2,7 @@
 // @id              explorer-persistent-tab-history
 // @name            Explorer Persistent Tab History
 // @description     Persistent closed-tab history, restore modes and a searchable history picker
-// @version         0.4.1
+// @version         0.4.2
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak
 // @license         MIT
@@ -15,7 +15,7 @@
 # Explorer Persistent Tab History
 
 Press Ctrl+Shift+T in an active File Explorer window to reopen the last
-closed filesystem tab, or enable Restore all closed tabs in Settings
+closed folder tab (including This PC), or enable Restore all closed tabs in Settings
 to reopen the entire saved history from oldest to newest.
 
 Press Ctrl+Shift+Y to open a compact Recently closed tabs flyout beside
@@ -310,6 +310,28 @@ struct TabInfo {
     std::wstring path;
 };
 
+// This PC is a virtual Shell folder, not a drive-backed path. Persist a
+// stable identifier in the existing paths-only history format.
+static constexpr wchar_t THIS_PC_PATH[] = L"shell:MyComputerFolder";
+static bool IsThisPCPath(const std::wstring& path) {
+    return path == THIS_PC_PATH;
+}
+static bool IsThisPCFolder(PCIDLIST_ABSOLUTE pidl) {
+    PIDLIST_ABSOLUTE computer = nullptr;
+    HRESULT hr = SHGetKnownFolderIDList(FOLDERID_ComputerFolder, 0, nullptr, &computer);
+    bool equal = SUCCEEDED(hr) && computer && ILIsEqual(pidl, computer);
+    CoTaskMemFree(computer);
+    if (equal) return true;
+    // Some Shell view implementations expose an equivalent parsing PIDL.
+    PWSTR parsing = nullptr;
+    if (SUCCEEDED(SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING, &parsing)) && parsing) {
+        equal = CompareStringOrdinal(parsing, -1,
+            L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", -1, TRUE) == CSTR_EQUAL;
+    }
+    CoTaskMemFree(parsing);
+    return equal;
+}
+
 static std::vector<TabInfo> GetCurrentTabs(bool* valid = nullptr) {
     if (valid) *valid = false;
     std::vector<TabInfo> tabs;
@@ -363,6 +385,8 @@ static std::vector<TabInfo> GetCurrentTabs(bool* valid = nullptr) {
                                     wchar_t path[MAX_PATH] = {};
                                     if (SHGetPathFromIDListW(pidl, path)) {
                                         folderPath = path;
+                                    } else if (pidl && IsThisPCFolder(pidl)) {
+                                        folderPath = THIS_PC_PATH;
                                     }
                                     CoTaskMemFree(pidl);
                                 }
@@ -409,6 +433,7 @@ static bool OpenAsTab(HWND hwndExplorer, const std::wstring& path) {
                               SMTO_ABORTIFHUNG, 1000, &result)) return false;
 
     HWND newTab = nullptr;
+    std::wstring observedPath;
     ULONGLONG deadline = GetTickCount64() + 3000;
     while (g_bRunning && GetTickCount64() < deadline && !newTab) {
         auto after = GetCurrentTabs(&valid);
@@ -417,12 +442,16 @@ static bool OpenAsTab(HWND hwndExplorer, const std::wstring& path) {
                 if (!existed(t.hwnd) && GetAncestor(t.hwnd, GA_ROOT) == hwndExplorer) {
                     if (newTab && newTab != t.hwnd) return false;
                     newTab = t.hwnd;
+                    observedPath = t.path;
                 }
             }
         }
         if (!newTab) Sleep(50);
     }
     if (!newTab) return false;
+    // With This PC as the default new-tab location, the native new tab is
+    // already the requested location. No additional navigation is needed.
+    if (IsThisPCPath(path) && IsThisPCPath(observedPath)) return true;
 
     IShellWindows* pSW = nullptr;
     if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr,
@@ -446,19 +475,26 @@ static bool OpenAsTab(HWND hwndExplorer, const std::wstring& path) {
                 if (SUCCEEDED(provider->QueryService(SID_STopLevelBrowser,
                                                      IID_PPV_ARGS(&browser)))) {
                     browser->GetWindow(&hwnd);
-                    browser->Release();
                 }
                 provider->Release();
             }
 
             if (hwnd == newTab && GetAncestor(hwnd, GA_ROOT) == hwndExplorer) {
+                if (IsThisPCPath(path) && browser) {
+                    PIDLIST_ABSOLUTE computer = nullptr;
+                    if (SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_ComputerFolder, 0, nullptr, &computer)) && computer) {
+                        requested = SUCCEEDED(browser->BrowseObject(computer, SBSP_ABSOLUTE | SBSP_SAMEBROWSER));
+                    }
+                    CoTaskMemFree(computer);
+                }
                 IWebBrowser2* wb = nullptr;
-                if (SUCCEEDED(disp->QueryInterface(IID_PPV_ARGS(&wb)))) {
+                if (!requested && SUCCEEDED(disp->QueryInterface(IID_PPV_ARGS(&wb)))) {
                     VARIANT destination, empty;
                     VariantInit(&destination);
                     VariantInit(&empty);
                     destination.vt = VT_BSTR;
-                    destination.bstrVal = SysAllocString(path.c_str());
+                    destination.bstrVal = SysAllocString(IsThisPCPath(path)
+                        ? L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}" : path.c_str());
                     if (destination.bstrVal) {
                         requested = SUCCEEDED(wb->Navigate2(
                             &destination, &empty, &empty, &empty, &empty));
@@ -467,6 +503,7 @@ static bool OpenAsTab(HWND hwndExplorer, const std::wstring& path) {
                     wb->Release();
                 }
             }
+            if (browser) browser->Release();
             disp->Release();
         }
     }
@@ -474,7 +511,7 @@ static bool OpenAsTab(HWND hwndExplorer, const std::wstring& path) {
     if (!requested) return false;
 
     // Navigate2 is asynchronous. Only consume an undo entry if its intended
-    // tab actually reaches the original filesystem location.
+    // tab actually reaches the original filesystem or supported Shell location.
     deadline = GetTickCount64() + 4000;
     while (g_bRunning && GetTickCount64() < deadline) {
         auto after = GetCurrentTabs(&valid);
@@ -660,6 +697,7 @@ static void DrawPickerX(HDC dc, RECT rect, COLORREF color) {
 }
 
 static std::wstring FolderName(const std::wstring& path) {
+    if (IsThisPCPath(path)) return L"This PC";
     size_t end = path.size();
     while (end > 3 && (path[end-1] == L'\\' || path[end-1] == L'/')) --end;
     if (end <= 3) return path;
@@ -710,7 +748,8 @@ static void PopulatePicker() {
     g_pressedId = 0;
     g_hoverRemove = false;
     for (auto it=entries.rbegin(); it!=entries.rend(); ++it) {
-        if (length && !StrStrIW(it->path.c_str(), filter.data())) continue;
+        if (length && !StrStrIW(it->path.c_str(), filter.data()) &&
+            !StrStrIW(FolderName(it->path).c_str(), filter.data())) continue;
         g_pickerRows.push_back(*it);
         LRESULT row = SendMessageW(g_pickerList, LB_ADDSTRING, 0,
                                    reinterpret_cast<LPARAM>(it->path.c_str()));
@@ -721,7 +760,7 @@ static void PopulatePicker() {
     InvalidateRect(g_pickerList, nullptr, TRUE);
     std::wstring status;
     if (length) status = std::to_wstring(g_pickerRows.size()) + L" of ";
-    status += std::to_wstring(entries.size()) + L" closed tabs";
+    status += std::to_wstring(entries.size()) + (entries.size()==1 ? L" closed tab" : L" closed tabs");
     status += L"  \u00b7  limit " + std::to_wstring(limit);
     SetWindowTextW(g_pickerStatus, status.c_str());
     RedrawWindow(g_pickerStatus, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
@@ -750,10 +789,33 @@ static bool DeleteHistory(bool all, uint64_t id, bool& sessionOnly) {
     }
     return true;
 }
+static void FitPickerHeightToHistory() {
+    if (!g_pickerWindow) return;
+    size_t rows;
+    { std::lock_guard<std::mutex> lk(g_mutex); rows=g_closedTabStack.size(); }
+    if (rows<1) rows=1;
+    if (rows>6) rows=6;
+    RECT window{}; GetWindowRect(g_pickerWindow,&window);
+    MONITORINFO monitor{}; monitor.cbSize=sizeof(monitor);
+    if (!GetMonitorInfoW(MonitorFromWindow(g_pickerWindow,MONITOR_DEFAULTTONEAREST),&monitor)) return;
+    int width=window.right-window.left;
+    int height=PickerPx(130+static_cast<int>(rows)*48);
+    int workHeight=monitor.rcWork.bottom-monitor.rcWork.top;
+    if (height>workHeight) height=workHeight;
+    int top=window.top;
+    if (top+height>monitor.rcWork.bottom) top=monitor.rcWork.bottom-height;
+    if (top<monitor.rcWork.top) top=monitor.rcWork.top;
+    if (height==window.bottom-window.top && top==window.top) return;
+    SetWindowPos(g_pickerWindow,nullptr,window.left,top,width,height,SWP_NOZORDER|SWP_NOACTIVATE);
+    HRGN region=CreateRoundRectRgn(0,0,width+1,height+1,PickerPx(14),PickerPx(14));
+    if(region && !SetWindowRgn(g_pickerWindow,region,TRUE)) DeleteObject(region);
+}
+
 static void RemovePickerHistory(bool all, uint64_t id) {
     bool sessionOnly = false;
     bool ok = DeleteHistory(all, id, sessionOnly);
     PopulatePicker();
+    if (ok) FitPickerHeightToHistory();
     if (!ok) SetWindowTextW(g_pickerStatus,L"Could not save changes. History retained.");
     else if (sessionOnly) SetWindowTextW(g_pickerStatus,L"Session history updated; disk unavailable.");
 }
@@ -909,7 +971,7 @@ static void DrawPickerRow(const DRAWITEMSTRUCT& item) {
     RECT path{title.left,r.top+PickerPx(28),title.right,r.bottom-PickerPx(5)};
     PickerText(item.hDC,FolderName(entry.path),title,g_pickerFont,
                selected?g_selectedText:g_text,DT_SINGLELINE|DT_END_ELLIPSIS|DT_VCENTER);
-    PickerText(item.hDC,entry.path,path,g_pickerSmallFont,
+    PickerText(item.hDC,IsThisPCPath(entry.path) ? std::wstring(L"File Explorer location") : entry.path,path,g_pickerSmallFont,
                selected?g_selectedText:g_muted,DT_SINGLELINE|DT_PATH_ELLIPSIS|DT_VCENTER);
     RECT remove{r.right-PickerPx(36),r.top+PickerPx(10),r.right-PickerPx(4),r.bottom-PickerPx(10)};
     if(hover && g_hoverRemove)
@@ -973,7 +1035,7 @@ static LRESULT CALLBACK PickerWndProc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM lP
             SendMessageW(g_pickerSearch,0x1501,TRUE,reinterpret_cast<LPARAM>(L"Search closed folders..."));
             SendMessageW(g_pickerSearch,WM_SETFONT,reinterpret_cast<WPARAM>(g_pickerSmallFont),TRUE);
             SendMessageW(g_pickerStatus,WM_SETFONT,reinterpret_cast<WPARAM>(g_pickerSmallFont),TRUE);
-            SendMessageW(g_pickerList,LB_SETITEMHEIGHT,0,PickerPx(54));
+            SendMessageW(g_pickerList,LB_SETITEMHEIGHT,0,PickerPx(48));
             return 0;
         }
         case WM_SIZE: LayoutPicker(hwnd); return 0;
@@ -1002,7 +1064,7 @@ static LRESULT CALLBACK PickerWndProc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM lP
         }
         case WM_MEASUREITEM: {
             auto* item=reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
-            if(item->CtlID==ID_LIST) { item->itemHeight=PickerPx(54); return TRUE; }
+            if(item->CtlID==ID_LIST) { item->itemHeight=PickerPx(48); return TRUE; }
             break;
         }
         case WM_DRAWITEM: {
@@ -1079,9 +1141,9 @@ static void ShowHistoryPicker(HWND target) {
         monitor.rcWork=anchor;
     size_t rows;
     { std::lock_guard<std::mutex> lk(g_mutex); rows=g_closedTabStack.size(); }
-    if(rows<2) rows=2;
+    if(rows<1) rows=1;
     if(rows>6) rows=6;
-    int width=PickerPx(480),height=PickerPx(130+static_cast<int>(rows)*54);
+    int width=PickerPx(440),height=PickerPx(130+static_cast<int>(rows)*48);
     int workWidth=monitor.rcWork.right-monitor.rcWork.left;
     int workHeight=monitor.rcWork.bottom-monitor.rcWork.top;
     if(width>workWidth) width=workWidth;
