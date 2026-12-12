@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.3 (development)
+
+- Store one history entry per unique folder location, keeping the latest closure. Normalize case, slashes and non-root trailing separators for comparisons.
+- Deduplicate existing history at startup and skip restoring locations already open in the invoking Explorer window.
+- Suppress closed-history recording for temporary This PC placeholders created during restoration.
+
 ## 0.4.2 (development)
 
 - Reduce flyout width from 480 to 440 logical pixels and row height from 54 to 48; fit the height to one through six entries and shrink after deletion.

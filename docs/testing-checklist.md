@@ -89,3 +89,5 @@ The flyout retains the original paths-only JSON file. Closing-time labels are no
 
 - [ ] v0.4.2: one history entry uses a smaller flyout; removing entries shrinks it without clipping the footer. Test six or more entries and scroll.
 - [ ] v0.4.2: open This PC as a tab, keep another Explorer tab open, wait for tracking, close This PC, and confirm it appears by name in the picker and can be reopened. Test when default new-tab location is This PC and when it is a different folder. Other virtual Shell locations are not supported by this change.
+
+- [ ] v0.4.3: close This PC repeatedly and close the same filesystem folder multiple times; verify each location appears once, newest closure first. Existing duplicates disappear on upgrade. Restore all creates at most one tab for each location, and skips tabs already open in the invoking window. Verify different drives with identical folder names remain separate. Close a newly restored real folder and confirm it records normally; transient This PC placeholders must not create history.

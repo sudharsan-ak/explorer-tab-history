@@ -2,7 +2,7 @@
 // @id              explorer-persistent-tab-history
 // @name            Explorer Persistent Tab History
 // @description     Persistent closed-tab history, restore modes and a searchable history picker
-// @version         0.4.2
+// @version         0.4.3
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak
 // @license         MIT
@@ -24,7 +24,9 @@ or use Restore all to reopen the saved history and dismiss the flyout.
 Clear history requires a second confirmation click.
 
 History is saved locally and survives restarting Explorer or Windows.
-The configurable history limit defaults to 100.
+History retains unique folder locations, newest closure first. Restoring
+skips locations already open in the target Explorer window.
+The configurable history limit defaults to 100 unique locations.
 
 History file: %LOCALAPPDATA%\ExplorerTabHistory\history.json
 
@@ -57,6 +59,7 @@ Disable the original mod before enabling this one.
 #include <vector>
 #include <string>
 #include <map>
+#include <set>
 #include <algorithm>
 #include <mutex>
 #include <atomic>
@@ -77,6 +80,9 @@ static std::mutex g_mutex;
 // Key: HWND of the top-level browser — stable for the tab's lifetime.
 // Value: last known path for that tab.
 static std::map<HWND, std::wstring> g_knownTabs;
+// Native new tabs can briefly show This PC during a restore. Only track
+// their real destination, not a transient default-location placeholder.
+static std::set<HWND> g_restorePlaceholders;
 
 // Undo stack: back = most recently closed.
 struct HistoryEntry {
@@ -116,6 +122,31 @@ static size_t ReadHistoryLimit() {
     if (value < 1) return 100;
     if (value > 1000) return 1000;
     return static_cast<size_t>(value);
+}
+
+// Canonicalize only lexical spelling, without I/O or resolving junctions.
+// The original display path is retained. Windows paths compare ordinally
+// without case; tolerate slash variations and non-root trailing slashes.
+static std::wstring LocationKey(std::wstring path) {
+    for (wchar_t& c : path) if (c == L'/') c = L'\\';
+    while (path.size() > 3 && path.back() == L'\\') path.pop_back();
+    return path;
+}
+
+static bool SameLocation(const std::wstring& a, const std::wstring& b) {
+    if (a.empty() || b.empty()) return false;
+    const auto keyA = LocationKey(a), keyB = LocationKey(b);
+    return CompareStringOrdinal(keyA.c_str(), -1, keyB.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
+static void RememberClosedLocationLocked(const std::wstring& path) {
+    if (path.empty()) return;
+    // One entry per location, most recently closed last. Removing the old ID
+    // also prevents a stale picker click from acting on the new closure.
+    g_closedTabStack.erase(std::remove_if(g_closedTabStack.begin(), g_closedTabStack.end(),
+        [&](const HistoryEntry& item) { return SameLocation(item.path, path); }),
+        g_closedTabStack.end());
+    g_closedTabStack.push_back({g_nextHistoryId++, path});
 }
 
 static void TrimHistoryLocked() {
@@ -290,13 +321,12 @@ static void LoadHistoryLocked() {
         Wh_Log(L"History: invalid file; keeping it untouched, using session history.");
         return;
     }
-    for (auto& path : paths) {
-        g_closedTabStack.push_back({g_nextHistoryId++, std::move(path)});
-    }
+    // Migrate existing paths-only files in place, keeping the most recent
+    // occurrence of each location and preserving order of other locations.
+    for (const auto& path : paths) RememberClosedLocationLocked(path);
     g_historyWritable = true;
-    size_t previousSize = g_closedTabStack.size();
     TrimHistoryLocked();
-    if (previousSize != g_closedTabStack.size()) SaveHistoryLocked();
+    if (paths.size() != g_closedTabStack.size()) SaveHistoryLocked();
     Wh_Log(L"History: loaded %u entries.", static_cast<unsigned>(g_closedTabStack.size()));
 }
 
@@ -423,6 +453,12 @@ static bool OpenAsTab(HWND hwndExplorer, const std::wstring& path) {
     bool valid = false;
     auto before = GetCurrentTabs(&valid);
     if (!valid) return false;
+    // A location already open in this Explorer window needs no extra tab.
+    // Do not skip tabs in other Explorer windows.
+    for (const auto& t : before) {
+        if (GetAncestor(t.hwnd, GA_ROOT) == hwndExplorer && SameLocation(t.path, path))
+            return true;
+    }
     auto existed = [&](HWND hwnd) {
         return std::any_of(before.begin(), before.end(),
                            [&](const TabInfo& t) { return t.hwnd == hwnd; });
@@ -449,9 +485,14 @@ static bool OpenAsTab(HWND hwndExplorer, const std::wstring& path) {
         if (!newTab) Sleep(50);
     }
     if (!newTab) return false;
-    // With This PC as the default new-tab location, the native new tab is
-    // already the requested location. No additional navigation is needed.
-    if (IsThisPCPath(path) && IsThisPCPath(observedPath)) return true;
+    // If the new tab is already at the destination, no navigation is needed.
+    if (SameLocation(path, observedPath)) return true;
+    // A default This PC view is only a temporary step in restoring another
+    // location. Never add that placeholder to closed history if it vanishes.
+    if (!IsThisPCPath(path) && (observedPath.empty() || IsThisPCPath(observedPath))) {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        g_restorePlaceholders.insert(newTab);
+    }
 
     IShellWindows* pSW = nullptr;
     if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr,
@@ -517,9 +558,7 @@ static bool OpenAsTab(HWND hwndExplorer, const std::wstring& path) {
         auto after = GetCurrentTabs(&valid);
         if (valid) {
             for (const auto& t : after) {
-                if (t.hwnd == newTab &&
-                    CompareStringOrdinal(t.path.c_str(), -1, path.c_str(), -1,
-                                         TRUE) == CSTR_EQUAL) return true;
+                if (t.hwnd == newTab && SameLocation(t.path, path)) return true;
             }
         }
         Sleep(75);
@@ -1359,11 +1398,22 @@ static DWORD WINAPI PollThread(LPVOID) {
                         currentMap.emplace(kv);
                         continue;
                     }
-                    if (!kv.second.empty()) {
-                        g_closedTabStack.push_back({g_nextHistoryId++, kv.second});
+                    const bool placeholder = g_restorePlaceholders.erase(kv.first) != 0;
+                    if (!kv.second.empty() && !(placeholder && IsThisPCPath(kv.second))) {
+                        RememberClosedLocationLocked(kv.second);
                         changed = true;
                     }
                 }
+            }
+            // Once a placeholder reaches a real filesystem destination, it
+            // behaves like any other tracked tab. Also discard markers for
+            // handles that disappeared before a poll could observe them.
+            for (auto it=g_restorePlaceholders.begin(); it!=g_restorePlaceholders.end();) {
+                auto tab=currentMap.find(*it);
+                if ((tab==currentMap.end() && !IsWindow(*it)) ||
+                    (tab!=currentMap.end() && !tab->second.empty() && !IsThisPCPath(tab->second)))
+                    it=g_restorePlaceholders.erase(it);
+                else ++it;
             }
             g_knownTabs = std::move(currentMap);
             seeded = true;
