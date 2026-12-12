@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.5 (development)
+
+- Apply saved Windhawk settings to the live tool process using its existing tracking loop as a fallback for missed settings callbacks.
+- Refresh settings before shortcut or picker actions; explicit Restore all remains independent of the shortcut mode.
+- Avoid repeated deduplication or disk writes when settings are unchanged.
+
 ## 0.4.4 (development)
 
 - Add **Allow duplicate tabs** setting. Off preserves unique-location behavior; on restores each closed tab independently, including duplicate locations.

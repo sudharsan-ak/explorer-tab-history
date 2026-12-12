@@ -2,7 +2,7 @@
 // @id              explorer-persistent-tab-history
 // @name            Explorer Persistent Tab History
 // @description     Persistent closed-tab history, restore modes and a searchable history picker
-// @version         0.4.4
+// @version         0.4.5
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak
 // @license         MIT
@@ -27,7 +27,8 @@ History is saved locally and survives restarting Explorer or Windows.
 By default, history retains unique folder locations, newest closure first,
 and skips locations already open in the target Explorer window. Enable
 Allow duplicate tabs to remember and restore individual duplicate closures.
-The configurable history limit defaults to 100 entries.
+The configurable history limit defaults to 100 entries. Settings apply
+without disabling and re-enabling the mod.
 
 History file: %LOCALAPPDATA%\ExplorerTabHistory\history.json
 
@@ -292,6 +293,34 @@ static bool SaveHistoryLocked() {
         DeleteFileW(temp.c_str());
     }
     return ok;
+}
+
+// Windhawk's tool process may not receive every settings-change callback.
+// Re-read the supported settings API from our existing worker threads. Only
+// mutate history and write the file when a setting actually changes.
+static void ApplySettingsLocked(size_t limit, bool restoreAll, bool allowDuplicates) {
+    const bool previousDuplicates = g_allowDuplicateTabs.load();
+    if (g_historyLimit == limit && g_restoreAll.load() == restoreAll &&
+        previousDuplicates == allowDuplicates) return;
+
+    g_historyLimit = limit;
+    g_restoreAll = restoreAll;
+    g_allowDuplicateTabs = allowDuplicates;
+
+    size_t before = g_closedTabStack.size();
+    if (previousDuplicates && !allowDuplicates) RemoveDuplicateHistoryLocked();
+    TrimHistoryLocked();
+    if (before != g_closedTabStack.size()) SaveHistoryLocked();
+    Wh_Log(L"Settings applied: history limit=%u, restore all=%d, duplicates=%d",
+        static_cast<unsigned>(g_historyLimit), restoreAll ? 1 : 0, allowDuplicates ? 1 : 0);
+}
+
+static void RefreshSettings() {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    const size_t limit = ReadHistoryLimit();
+    const bool restoreAll = Wh_GetIntSetting(L"restoreAll") != 0;
+    const bool allowDuplicates = Wh_GetIntSetting(L"allowDuplicateTabs") != 0;
+    ApplySettingsLocked(limit, restoreAll, allowDuplicates);
 }
 
 static void LoadHistoryLocked() {
@@ -1246,16 +1275,22 @@ static DWORD WINAPI RestoreThread(LPVOID) {
     PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
     while (g_bRunning && GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (!msg.hwnd && msg.message == MSG_RESTORE) {
-            bool all = msg.wParam != 0;
+            RefreshSettings();
+            // 1 is the flyout's explicit Restore all button; 0 and 2 are
+            // keyboard requests. Evaluate keyboard mode now, not in the hook.
+            bool all = msg.wParam == 1 || g_restoreAll.load();
+            if (all) g_restoreAllPending = true;
             RestoreRequestedTabs(reinterpret_cast<HWND>(msg.lParam), all);
-            if (all) g_restoreAllPending = false;
+            if (all || msg.wParam != 0) g_restoreAllPending = false;
             continue;
         }
         if (!msg.hwnd && msg.message == MSG_HISTORY_PICKER) {
+            RefreshSettings();
             ShowHistoryPicker(reinterpret_cast<HWND>(msg.lParam));
             continue;
         }
         if (!msg.hwnd && msg.message == MSG_RESTORE_SELECTED) {
+            RefreshSettings();
             HWND target = g_selectedTarget;
             uint64_t id = g_selectedHistoryId;
             g_selectedTarget = nullptr;
@@ -1315,7 +1350,7 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lP
                 if (all && g_restoreAllPending.exchange(true)) return 1;
                 UINT message = kb->vkCode == 'T' ? MSG_RESTORE : MSG_HISTORY_PICKER;
                 if (PostThreadMessageW(g_dwRestoreThreadId, message,
-                                       all ? 1 : 0, reinterpret_cast<LPARAM>(target))) {
+                                       all ? 2 : 0, reinterpret_cast<LPARAM>(target))) {
                     return 1;
                 }
                 if (all) g_restoreAllPending = false;
@@ -1402,6 +1437,8 @@ static DWORD WINAPI PollThread(LPVOID) {
 
     bool seeded = false;
     while (g_bRunning) {
+        // Settings fallback piggybacks on the existing 750/1500 ms loop.
+        RefreshSettings();
         // Slower scans in the background still detect closing the final window,
         // which immediately moves focus away from Explorer.
         bool valid = false;
@@ -1661,14 +1698,7 @@ void Wh_ModAfterInit() {
 
 void Wh_ModSettingsChanged() {
     if (g_isToolModProcessLauncher) return;
-    std::lock_guard<std::mutex> lk(g_mutex);
-    g_historyLimit = ReadHistoryLimit();
-    g_restoreAll = Wh_GetIntSetting(L"restoreAll") != 0;
-    g_allowDuplicateTabs = Wh_GetIntSetting(L"allowDuplicateTabs") != 0;
-    size_t before = g_closedTabStack.size();
-    if (!g_allowDuplicateTabs) RemoveDuplicateHistoryLocked();
-    TrimHistoryLocked();
-    if (before != g_closedTabStack.size()) SaveHistoryLocked();
+    RefreshSettings();
 }
 
 void Wh_ModUninit() {
