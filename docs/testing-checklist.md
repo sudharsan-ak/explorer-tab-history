@@ -131,3 +131,19 @@ Known: very rapid events can escape polling, exact visual order and selected tab
 - [ ] Confirm the original v0.5.0 restoration/session tests still pass.
 
 Other open windows are enumerated when the picker opens. A partially unavailable virtual location may display as Unknown location; Windows controls the actual foreground activation. 
+
+
+### v0.5.2: Windows and Closed tabs views (design option 2)
+
+- [ ] Compile v0.5.2 and open the picker with two Explorer windows and mixed closed history. Verify the native Explorer icon, This PC icon, two segments and matching outlined Clear history, X and Restore all buttons.
+- [ ] Windows shows other open windows and only closed window groups. Click a group header/chevron to expand or collapse; no tab or window is restored by expansion. Large groups scroll as individual child rows with no repeated continuation header.
+- [ ] Click Switch on an open window to focus it. Its expanded child rows also switch to the existing window (exact tab selection within that window is not implemented).
+- [ ] Expand a closed group with at least three distinct tabs. Click Restore on a child: only that tab opens in the invoking window. Reopen picker; the group count decreases by one and remaining children persist.
+- [ ] Closed tabs lists standalone tab closures and each member of closed windows, with source group context. Restore an individual group child from this view, then switch back to Windows to confirm the group reflects the change.
+- [ ] Remove an individual child via X or Delete, including after filtering and scrolling. Only that occurrence disappears. Verify duplicate names/locations with Allow duplicate tabs enabled and that the group disappears only when its last child is consumed.
+- [ ] Click Restore window to recreate the group with all remaining tabs. X on a parent removes the entire group.
+- [ ] Search both views, switch views while searching, check count and empty states. Keyboard: Enter expands/collapses groups or restores individual tabs; Space on a parent performs its whole-window action, Left/Right collapses/expands, Delete removes a closed row.
+- [ ] Restore all and Clear history still affect global closed history only, independent of active view/search.
+- [ ] Confirm settings, session restoration and Ctrl+Shift+T are unchanged. Test actual native rendering and behavior in light/dark modes on Windows.
+
+Portable model checks covered mixed grouped/single history, child index identity, duplicate occurrences, stale snapshot protection, restore failure retention, disk-write rollback, and Windows/Closed tabs row generation and filtering.
