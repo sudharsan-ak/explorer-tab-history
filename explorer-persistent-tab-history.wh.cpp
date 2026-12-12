@@ -2,7 +2,7 @@
 // @id              explorer-persistent-tab-history
 // @name            Explorer Persistent Tab History
 // @description     Persistent closed-tab history, restore modes and a searchable history picker
-// @version         0.4.0
+// @version         0.4.1
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak
 // @license         MIT
@@ -572,7 +572,7 @@ static uint64_t g_selectedHistoryId = 0;
 static HWND g_selectedTarget = nullptr;
 static bool g_confirmClear = false;
 static int g_hoverRow = -1;
-static int g_pressedRow = -1;
+static uint64_t g_pressedId = 0;
 static bool g_pressedRemove = false;
 static bool g_hoverRemove = false;
 static COLORREF g_bg, g_text, g_muted, g_border, g_hover, g_selected, g_searchBg;
@@ -706,7 +706,8 @@ static void PopulatePicker() {
     SendMessageW(g_pickerList, WM_SETREDRAW, FALSE, 0);
     SendMessageW(g_pickerList, LB_RESETCONTENT, 0, 0);
     g_pickerRows.clear();
-    g_hoverRow = g_pressedRow = -1;
+    g_hoverRow = -1;
+    g_pressedId = 0;
     g_hoverRemove = false;
     for (auto it=entries.rbegin(); it!=entries.rend(); ++it) {
         if (length && !StrStrIW(it->path.c_str(), filter.data())) continue;
@@ -723,6 +724,7 @@ static void PopulatePicker() {
     status += std::to_wstring(entries.size()) + L" closed tabs";
     status += L"  \u00b7  limit " + std::to_wstring(limit);
     SetWindowTextW(g_pickerStatus, status.c_str());
+    RedrawWindow(g_pickerStatus, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
     EnableWindow(g_pickerClear, !entries.empty());
     EnableWindow(g_pickerRestoreAll, !entries.empty());
     g_confirmClear = false;
@@ -756,14 +758,18 @@ static void RemovePickerHistory(bool all, uint64_t id) {
     else if (sessionOnly) SetWindowTextW(g_pickerStatus,L"Session history updated; disk unavailable.");
 }
 
+static void OpenPickerEntry(HWND hwnd, uint64_t id) {
+    if (!hwnd || !id) return;
+    g_selectedHistoryId = id;
+    g_selectedTarget = g_pickerTarget;
+    DestroyWindow(hwnd);
+    PostThreadMessageW(GetCurrentThreadId(), MSG_RESTORE_SELECTED, 0, 0);
+}
 static void OpenPickerSelection(HWND hwnd) {
     if (!g_pickerList || !hwnd) return;
     LRESULT selected = SendMessageW(g_pickerList, LB_GETCURSEL, 0, 0);
     if (selected < 0 || static_cast<size_t>(selected) >= g_pickerRows.size()) return;
-    g_selectedHistoryId = g_pickerRows[static_cast<size_t>(selected)].id;
-    g_selectedTarget = g_pickerTarget;
-    DestroyWindow(hwnd);
-    PostThreadMessageW(GetCurrentThreadId(), MSG_RESTORE_SELECTED, 0, 0);
+    OpenPickerEntry(hwnd, g_pickerRows[static_cast<size_t>(selected)].id);
 }
 static void RestoreAllFromPicker(HWND hwnd) {
     HWND target = g_pickerTarget;
@@ -777,19 +783,33 @@ static void RestoreAllFromPicker(HWND hwnd) {
         g_restoreAllPending = false;
 }
 
-static int PickerRowAt(HWND hwnd, LPARAM lParam) {
-    LRESULT hit = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, lParam);
-    int row = LOWORD(hit);
-    if (HIWORD(hit) || row < 0 || static_cast<size_t>(row) >= g_pickerRows.size()) return -1;
-    RECT item{};
-    if (SendMessageW(hwnd,LB_GETITEMRECT,row,reinterpret_cast<LPARAM>(&item)) == LB_ERR)
-        return -1;
-    POINT point{static_cast<short>(LOWORD(lParam)),static_cast<short>(HIWORD(lParam))};
-    return PtInRect(&item,point) ? row : -1;
-}
-static bool PickerRemoveAt(HWND hwnd, LPARAM lParam) {
-    RECT rect{}; GetClientRect(hwnd,&rect);
-    return static_cast<short>(LOWORD(lParam)) >= rect.right-PickerPx(38);
+struct PickerHit {
+    int row = -1;
+    uint64_t id = 0;
+    bool remove = false;
+};
+
+static PickerHit HitTestPicker(HWND hwnd, LPARAM lParam) {
+    POINT point{static_cast<short>(LOWORD(lParam)),
+                static_cast<short>(HIWORD(lParam))};
+    RECT client{};
+    GetClientRect(hwnd,&client);
+    if (!PtInRect(&client,point)) return {};
+    // Use the same actual item rectangles that the owner-drawn list uses.
+    // LB_ITEMFROMPOINT returns a nearest item even outside its true bounds
+    // and can disagree with the visually drawn rows after scrolling.
+    LRESULT top = SendMessageW(hwnd,LB_GETTOPINDEX,0,0);
+    if (top < 0) return {};
+    for (size_t row=static_cast<size_t>(top);row<g_pickerRows.size();++row) {
+        RECT rect{};
+        if (SendMessageW(hwnd,LB_GETITEMRECT,row,reinterpret_cast<LPARAM>(&rect)) == LB_ERR)
+            break;
+        if (rect.top >= client.bottom) break;
+        if (!PtInRect(&rect,point)) continue;
+        RECT remove{rect.right-PickerPx(38),rect.top,rect.right,rect.bottom};
+        return {static_cast<int>(row),g_pickerRows[row].id,PtInRect(&remove,point)!=FALSE};
+    }
+    return {};
 }
 
 static LRESULT CALLBACK PickerListProc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM lParam) {
@@ -810,8 +830,9 @@ static LRESULT CALLBACK PickerListProc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM l
             return result;
         }
         case WM_MOUSEMOVE: {
-            int row=PickerRowAt(hwnd,lParam);
-            bool remove=row>=0 && PickerRemoveAt(hwnd,lParam);
+            PickerHit hit=HitTestPicker(hwnd,lParam);
+            int row=hit.row;
+            bool remove=hit.remove;
             if (row!=g_hoverRow || remove!=g_hoverRemove) {
                 g_hoverRow=row; g_hoverRemove=remove; InvalidateRect(hwnd,nullptr,FALSE);
             }
@@ -823,33 +844,40 @@ static LRESULT CALLBACK PickerListProc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM l
             g_hoverRow=-1; g_hoverRemove=false; InvalidateRect(hwnd,nullptr,FALSE);
             break;
         case WM_LBUTTONDOWN: {
-            int row=PickerRowAt(hwnd,lParam);
-            if(row>=0) {
-                g_pressedRow=row; g_pressedRemove=PickerRemoveAt(hwnd,lParam);
-                SetFocus(hwnd); SendMessageW(hwnd,LB_SETCURSEL,row,0);
-                SetCapture(hwnd); InvalidateRect(hwnd,nullptr,FALSE);
+            PickerHit hit=HitTestPicker(hwnd,lParam);
+            if(hit.id) {
+                // Pin the actual clicked entry ID before focus/selection can
+                // scroll the list or change its selected row.
+                g_pressedId=hit.id;
+                g_pressedRemove=hit.remove;
+                if(!hit.remove) {
+                    SetFocus(hwnd);
+                    SendMessageW(hwnd,LB_SETCURSEL,hit.row,0);
+                }
+                SetCapture(hwnd);
+                InvalidateRect(hwnd,nullptr,FALSE);
                 return 0;
             }
             break;
         }
         case WM_LBUTTONUP:
-            if(g_pressedRow>=0) {
-                int pressed=g_pressedRow;
-                bool remove=g_pressedRemove;
-                int row=PickerRowAt(hwnd,lParam);
-                bool removeAt=PickerRemoveAt(hwnd,lParam);
-                g_pressedRow=-1;
+            if(g_pressedId) {
+                const uint64_t pressed=g_pressedId;
+                const bool remove=g_pressedRemove;
+                const PickerHit hit=HitTestPicker(hwnd,lParam);
+                g_pressedId=0;
                 if(GetCapture()==hwnd) ReleaseCapture();
-                if(pressed==row && remove==removeAt &&
-                   static_cast<size_t>(row)<g_pickerRows.size()) {
-                    if(remove) RemovePickerHistory(false,g_pickerRows[row].id);
-                    else OpenPickerSelection(g_pickerWindow);
+                // If content or scroll position changed mid-click, do nothing.
+                // Never act on a different entry or on the selected row.
+                if(pressed==hit.id && remove==hit.remove) {
+                    if(remove) RemovePickerHistory(false,pressed);
+                    else OpenPickerEntry(g_pickerWindow,pressed);
                 }
                 return 0;
             }
             break;
         case WM_CAPTURECHANGED:
-            g_pressedRow=-1; break;
+            g_pressedId=0; break;
         case WM_KEYDOWN:
             if(wParam==VK_DELETE) {
                 LRESULT selected=SendMessageW(hwnd,LB_GETCURSEL,0,0);
@@ -1018,7 +1046,7 @@ static LRESULT CALLBACK PickerWndProc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM lP
             g_pickerSearch=g_pickerList=g_pickerStatus=nullptr;
             g_pickerClear=g_pickerRestoreAll=g_pickerClose=nullptr;
             g_pickerRows.clear(); g_pickerListOriginal=nullptr;
-            g_hoverRow=g_pressedRow=-1; g_confirmClear=false;
+            g_hoverRow=-1; g_pressedId=0; g_confirmClear=false;
             if(g_pickerFont) DeleteObject(g_pickerFont);
             if(g_pickerSmallFont) DeleteObject(g_pickerSmallFont);
             if(g_pickerTitleFont) DeleteObject(g_pickerTitleFont);

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.1 (development)
+
+- Use actual list item rectangles and stable history IDs for pointer hit testing.
+- Do not change selection or scroll position when clicking a row's remove button.
+- Cancel clicks if their target entry changes before mouse-up.
+- Refresh the stored-count footer immediately after changes.
+
 ## 0.4.0 (development)
 
 - Replace the traditional picker with a compact, borderless, rounded light/dark flyout and folder name/path rows.

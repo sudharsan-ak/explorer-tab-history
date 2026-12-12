@@ -84,3 +84,5 @@ Batch restoration is asynchronous, one tab after another. Avoid pressing repeate
 - [ ] Verify ordinary tabs, failed restore retention and multiple windows remain functional.
 
 The flyout retains the original paths-only JSON file. Closing-time labels are not yet persisted. Native scrollbars may follow the operating system's control styling; test appearance locally. A permanent Explorer button is a separate PR.
+
+- [ ] v0.4.1: with two or more entries and the first selected, click X on the second row. Only that second entry is removed and count decreases immediately. Repeat after scrolling and filtering; click a row body to restore exactly that folder.
