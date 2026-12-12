@@ -1,0 +1,11 @@
+# Local build output
+*.obj
+*.dll
+*.pdb
+*.exe
+build/
+.vs/
+# Local history and logs
+history.json
+history.json.tmp
+*.log
