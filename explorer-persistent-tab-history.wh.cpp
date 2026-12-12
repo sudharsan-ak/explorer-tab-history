@@ -2,7 +2,7 @@
 // @id              explorer-persistent-tab-history
 // @name            Explorer Persistent Tab History
 // @description     Persistent tab and window history with optional session restoration
-// @version         0.5.1
+// @version         0.5.2
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak
 // @license         MIT
@@ -19,10 +19,11 @@ closed folder tab or entire closed Explorer window, newest closure first.
 Enable Restore all closed tabs to reopen the entire saved history from oldest
 to newest, preserving closed window groups.
 
-Press Ctrl+Shift+Y to open the Explorer tabs picker. It shows other open
-Explorer windows (excluding the invoking window) above global closed history.
-Click an open window to switch to it. Click a closed folder or window group
-to restore it, click its X to remove the entry,
+Press Ctrl+Shift+Y to open the Explorer tabs picker. The Windows view shows
+other open windows and expandable closed window groups. Switch or restore
+a whole window using its button; expand groups to access individual tabs.
+The Closed tabs view lists every recoverable tab, including group members.
+Restore or remove a single tab without consuming its remaining window group,
 or use Restore all to reopen the saved history and dismiss the flyout.
 Clear history requires a second confirmation click.
 
@@ -81,6 +82,7 @@ Disable the original mod before enabling this one.
 #include <mutex>
 #include <atomic>
 #include <cstdint>
+#include <memory>
 
 // ---------------------------------------------------------------------------
 // Globals
@@ -822,6 +824,40 @@ static bool RestoreHistoryEntry(uint64_t id, HWND target) {
 }
 
 
+// Child selections are indexed against the exact displayed group snapshot.
+// A dedup/limit change may shift indices; never guess which duplicate was clicked.
+static bool RemoveHistoryChild(const HistoryEntry& expected,size_t index,bool& sessionOnly) {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    auto it=std::find_if(g_closedTabStack.begin(),g_closedTabStack.end(),[&](const auto& e){return e.id==expected.id;});
+    if (it==g_closedTabStack.end() || it->paths!=expected.paths || index>=it->paths.size()) return false;
+    auto before=g_closedTabStack;
+    it->paths.erase(it->paths.begin()+index);
+    if (it->paths.empty()) g_closedTabStack.erase(it);
+    sessionOnly=!g_historyWritable;
+    if (g_historyWritable && !SaveHistoryLocked()) {
+        g_closedTabStack=std::move(before);
+        return false;
+    }
+    return true;
+}
+
+static bool RestoreHistoryChild(const HistoryEntry& expected,size_t index,HWND target) {
+    std::wstring path;
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        auto it=std::find_if(g_closedTabStack.begin(),g_closedTabStack.end(),[&](const auto& e){return e.id==expected.id;});
+        if (it==g_closedTabStack.end() || it->paths!=expected.paths || index>=it->paths.size()) return false;
+        path=it->paths[index];
+    }
+    if (!target || !IsWindow(target) || !OpenAsTab(target,path)) return false;
+    bool sessionOnly=false;
+    if (!RemoveHistoryChild(expected,index,sessionOnly)) {
+        Wh_Log(L"History: restored tab but history changed or could not be saved; retained remaining history.");
+        return false;
+    }
+    return true;
+}
+
 static void RestoreRequestedTabs(HWND target, bool all) {
     std::vector<uint64_t> ids;
     {
@@ -853,6 +889,8 @@ static constexpr int ID_SEARCH = 101;
 static constexpr int ID_LIST = 102;
 static constexpr int ID_CLEAR = 103;
 static constexpr int ID_RESTORE_ALL = 104;
+static constexpr int ID_WINDOWS_VIEW = 105;
+static constexpr int ID_TABS_VIEW = 106;
 static HWND g_pickerWindow = nullptr;
 static HWND g_pickerTarget = nullptr;
 static HWND g_pickerSearch = nullptr;
@@ -861,22 +899,31 @@ static HWND g_pickerStatus = nullptr;
 static HWND g_pickerClear = nullptr;
 static HWND g_pickerRestoreAll = nullptr;
 static HWND g_pickerClose = nullptr;
+static HWND g_pickerWindowsView = nullptr;
+static HWND g_pickerTabsView = nullptr;
 static UINT g_pickerDpi = 96;
 static HFONT g_pickerFont = nullptr;
 static HFONT g_pickerSmallFont = nullptr;
 static HFONT g_pickerTitleFont = nullptr;
 static HICON g_folderIcon = nullptr;
+static HICON g_explorerIcon = nullptr;
+static HICON g_computerIcon = nullptr;
 static HBRUSH g_pickerBgBrush = nullptr;
 static HBRUSH g_pickerSearchBrush = nullptr;
 static WNDPROC g_pickerListOriginal = nullptr;
-enum class PickerRowKind { Header, OpenWindow, ClosedEntry };
+enum class PickerRowKind { Header, OpenWindow, OpenChild, ClosedWindow, ClosedTab };
+enum class PickerAction { None, Main, Primary, Remove };
 struct PickerRow {
     PickerRowKind kind;
     std::wstring title;
-    Paths details; // one line per saved folder name in an open window
-    HistoryEntry history{};
-    HWND root = nullptr;
-    DWORD process = 0;
+    std::wstring detail;
+    std::shared_ptr<const HistoryEntry> history;
+    size_t childIndex=0;
+    HWND root=nullptr;
+    DWORD process=0;
+    bool expanded=false;
+    bool indented=false;
+    std::wstring path;
 };
 struct PickerOpenWindow {
     HWND root;
@@ -885,13 +932,19 @@ struct PickerOpenWindow {
 };
 static std::vector<PickerRow> g_pickerRows;
 static std::vector<PickerOpenWindow> g_pickerOpenWindows;
-static uint64_t g_selectedHistoryId = 0;
-static HWND g_selectedTarget = nullptr;
+static std::set<HWND> g_expandedOpen;
+static std::set<uint64_t> g_expandedClosed;
+static bool g_pickerShowTabs=false;
+static std::shared_ptr<const HistoryEntry> g_selectedHistory;
+static bool g_selectedIsChild=false;
+static size_t g_selectedChildIndex=0;
+static HWND g_selectedTarget=nullptr;
+
 static bool g_confirmClear = false;
 static int g_hoverRow = -1;
 static size_t g_pressedToken = 0;
-static bool g_pressedRemove = false;
-static bool g_hoverRemove = false;
+static PickerAction g_pressedAction=PickerAction::None;
+static PickerAction g_hoverAction=PickerAction::None;
 static COLORREF g_bg, g_text, g_muted, g_border, g_hover, g_selected, g_searchBg;
 static COLORREF g_accent, g_selectedText;
 
@@ -986,15 +1039,18 @@ static std::wstring FolderName(const std::wstring& path) {
     return path.substr(separator+1, end-separator-1);
 }
 
-static std::wstring EntryTitle(const HistoryEntry& entry) {
-    return entry.window ? L"Explorer window ("+std::to_wstring(entry.paths.size())+L" tabs)" : FolderName(entry.paths.front());
+static std::wstring WindowTitle(size_t count) {
+    return L"Explorer window \u00b7 "+std::to_wstring(count)+(count==1?L" tab":L" tabs");
 }
-static std::wstring EntryDetails(const HistoryEntry& entry) {
-    if (!entry.window) return IsThisPCPath(entry.paths.front()) ? L"File Explorer location" : entry.paths.front();
+static std::wstring PathDescription(const std::wstring& path) {
+    if (path.empty()) return L"Location unavailable";
+    return IsThisPCPath(path)?L"File Explorer location":path;
+}
+static std::wstring WindowSummary(const Paths& paths) {
     std::wstring names;
-    for (const auto& path:entry.paths) {
-        if (!names.empty()) names += L"  \u00b7  ";
-        names += FolderName(path);
+    for (const auto& path:paths) {
+        if (!names.empty()) names+=L" \u00b7 ";
+        names+=path.empty()?L"Unknown location":FolderName(path);
     }
     return names;
 }
@@ -1043,12 +1099,17 @@ static bool PickerMatches(const std::wstring& title,const Paths& paths,const wch
         return StrStrIW(path.c_str(),query) || StrStrIW(PickerFolderName(path).c_str(),query);
     });
 }
+static bool PickerParent(const PickerRow& row) {
+    return row.kind==PickerRowKind::OpenWindow || row.kind==PickerRowKind::ClosedWindow;
+}
+static bool PickerClosed(const PickerRow& row) {
+    return row.kind==PickerRowKind::ClosedWindow || row.kind==PickerRowKind::ClosedTab;
+}
 static int PickerRowHeight(const PickerRow& row) {
     if (row.kind==PickerRowKind::Header) return PickerPx(25);
-    if (row.kind==PickerRowKind::OpenWindow)
-        return PickerPx(31+17*static_cast<int>(row.details.size()));
-    return PickerPx(48);
+    return PickerPx(PickerParent(row)?50:42);
 }
+
 static bool PickerRowActionable(size_t index) {
     return index<g_pickerRows.size() && g_pickerRows[index].kind!=PickerRowKind::Header;
 }
@@ -1061,18 +1122,23 @@ static int FindPickerAction(int start,int step) {
 
 static void LayoutPicker(HWND hwnd) {
     if (!g_pickerSearch || !g_pickerList || !g_pickerStatus ||
-        !g_pickerClear || !g_pickerRestoreAll || !g_pickerClose) return;
+        !g_pickerClear || !g_pickerRestoreAll || !g_pickerClose ||
+        !g_pickerWindowsView || !g_pickerTabsView) return;
     RECT rect{}; GetClientRect(hwnd, &rect);
     int p = PickerPx(12), width = rect.right, height = rect.bottom;
     int header = PickerPx(42), searchH = PickerPx(32);
     int footer = height - PickerPx(42);
-    int closeW = PickerPx(30), clearW = PickerPx(116), restoreW = PickerPx(112);
+    int closeW=PickerPx(30), clearW=PickerPx(105), restoreW=PickerPx(112);
     MoveWindow(g_pickerClose, width-p-closeW, PickerPx(6), closeW, PickerPx(28), TRUE);
     MoveWindow(g_pickerClear, width-p-closeW-clearW-PickerPx(4), PickerPx(6),
                clearW, PickerPx(28), TRUE);
     MoveWindow(g_pickerSearch, p+PickerPx(28), header+PickerPx(7),
                Positive(width-2*p-PickerPx(36)), PickerPx(22), TRUE);
-    int listTop = header+searchH+PickerPx(10);
+    int segmentY=header+searchH+PickerPx(9), segmentH=PickerPx(31);
+    int half=Positive((width-2*p-PickerPx(7))/2);
+    MoveWindow(g_pickerWindowsView,p+PickerPx(3),segmentY+PickerPx(3),half,segmentH-PickerPx(6),TRUE);
+    MoveWindow(g_pickerTabsView,p+PickerPx(4)+half,segmentY+PickerPx(3),half,segmentH-PickerPx(6),TRUE);
+    int listTop=segmentY+segmentH+PickerPx(5);
     MoveWindow(g_pickerList, p, listTop, Positive(width-2*p),
                Positive(footer-listTop-PickerPx(4)), TRUE);
     MoveWindow(g_pickerStatus, p, footer+PickerPx(12),
@@ -1089,76 +1155,74 @@ static void PopulatePicker() {
     GetWindowTextW(g_pickerSearch,filter.data(),length+1);
     std::vector<HistoryEntry> entries;
     size_t limit;
-    {
-        std::lock_guard<std::mutex> lk(g_mutex);
-        entries=g_closedTabStack;
-        limit=g_historyLimit;
-    }
+    { std::lock_guard<std::mutex> lk(g_mutex); entries=g_closedTabStack; limit=g_historyLimit; }
     if (GetCapture()==g_pickerList) ReleaseCapture();
     SendMessageW(g_pickerList,WM_SETREDRAW,FALSE,0);
     SendMessageW(g_pickerList,LB_RESETCONTENT,0,0);
-    g_pickerRows.clear();
-    g_hoverRow=-1;
-    g_pressedToken=0;
-    g_hoverRemove=false;
+    g_pickerRows.clear(); g_hoverRow=-1; g_pressedToken=0; g_hoverAction=PickerAction::None;
     auto addRow=[&](PickerRow row) {
         g_pickerRows.push_back(std::move(row));
-        // Variable-height owner drawing measures the just-added row; store
-        // its model before LB_ADDSTRING, and explicitly set its height too.
-        LRESULT index=SendMessageW(g_pickerList,LB_ADDSTRING,0,
-            reinterpret_cast<LPARAM>(g_pickerRows.back().title.c_str()));
+        LRESULT index=SendMessageW(g_pickerList,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(g_pickerRows.back().title.c_str()));
         if (index<0) { g_pickerRows.pop_back(); return; }
         SendMessageW(g_pickerList,LB_SETITEMHEIGHT,index,PickerRowHeight(g_pickerRows.back()));
     };
+    auto addChild=[&](const std::shared_ptr<const HistoryEntry>& entry,size_t index,bool indent) {
+        const auto& path=entry->paths[index];
+        PickerRow row{PickerRowKind::ClosedTab,PickerFolderName(path),PathDescription(path)};
+        row.history=entry; row.childIndex=index; row.indented=indent; row.path=path;
+        if (g_pickerShowTabs && entry->window)
+            row.detail=L"Closed window ("+std::to_wstring(entry->paths.size())+(entry->paths.size()==1?L" tab) ":L" tabs) ")+L"\u00b7 "+row.detail;
+        addRow(std::move(row));
+    };
     size_t openCount=0,openMatches=0,closedMatches=0;
-    // Listbox item height is limited to 255 physical pixels; use fewer
-    // names per row at unusually high display scaling.
-    size_t namesPerRow=4;
-    while (namesPerRow>1 && PickerPx(31+17*static_cast<int>(namesPerRow))>255) --namesPerRow;
     for (const auto& window:g_pickerOpenWindows) {
         if (!IsLiveExplorerWindow(window.root,window.process)) continue;
         ++openCount;
-        const auto title=L"Explorer window ("+std::to_wstring(window.paths.size())+
-                         (window.paths.size()==1?L" tab)":L" tabs)");
+        if (g_pickerShowTabs) continue;
+        auto title=WindowTitle(window.paths.size());
         if (!PickerMatches(title,window.paths,filter.data())) continue;
-        if (!openMatches++) addRow({PickerRowKind::Header,L"OTHER OPEN WINDOWS",{}});
-        // Keep every folder visible, even in a very large window. Split long
-        // groups into scrollable continuation rows of at most four names so
-        // each row fits within the native listbox's size limit at normal DPI.
-        for (size_t first=0;first<window.paths.size();first+=namesPerRow) {
-            PickerRow row{PickerRowKind::OpenWindow,first?L"More tabs in this window":title,{}};
-            row.root=window.root;
-            row.process=window.process;
-            for (size_t i=first;i<window.paths.size() && i<first+namesPerRow;++i)
-                row.details.push_back(PickerFolderName(window.paths[i]));
-            addRow(std::move(row));
+        if (!openMatches++) addRow({PickerRowKind::Header,L"OTHER OPEN WINDOWS",L""});
+        bool expanded=g_expandedOpen.count(window.root)!=0;
+        PickerRow row{PickerRowKind::OpenWindow,title,WindowSummary(window.paths)};
+        row.root=window.root; row.process=window.process; row.expanded=expanded;
+        addRow(std::move(row));
+        if (expanded) for (const auto& path:window.paths) {
+            PickerRow child{PickerRowKind::OpenChild,PickerFolderName(path),PathDescription(path)};
+            child.root=window.root; child.process=window.process; child.indented=true; child.path=path;
+            addRow(std::move(child));
         }
     }
     for (auto it=entries.rbegin();it!=entries.rend();++it) {
-        auto title=EntryTitle(*it);
-        if (!PickerMatches(title,it->paths,filter.data())) continue;
-        if (!closedMatches++) addRow({PickerRowKind::Header,L"RECENTLY CLOSED",{}});
-        PickerRow row{PickerRowKind::ClosedEntry,std::move(title),{}};
-        row.history=*it;
-        addRow(std::move(row));
+        auto entry=std::make_shared<const HistoryEntry>(*it);
+        if (g_pickerShowTabs) {
+            for (size_t i=0;i<entry->paths.size();++i) {
+                if (!PickerMatches(PickerFolderName(entry->paths[i]),Paths{entry->paths[i]},filter.data())) continue;
+                if (!closedMatches++) addRow({PickerRowKind::Header,L"ALL CLOSED TABS",L""});
+                addChild(entry,i,false);
+            }
+        } else if (entry->window) {
+            auto title=WindowTitle(entry->paths.size());
+            if (!PickerMatches(title,entry->paths,filter.data())) continue;
+            if (!closedMatches++) addRow({PickerRowKind::Header,L"RECENTLY CLOSED WINDOWS",L""});
+            bool expanded=g_expandedClosed.count(entry->id)!=0;
+            PickerRow row{PickerRowKind::ClosedWindow,title,WindowSummary(entry->paths)};
+            row.history=entry; row.expanded=expanded;
+            addRow(std::move(row));
+            if (expanded) for (size_t i=0;i<entry->paths.size();++i) addChild(entry,i,true);
+        }
     }
     int first=FindPickerAction(0,1);
-    if (first>=0) {
-        SendMessageW(g_pickerList,LB_SETCURSEL,first,0);
-        SendMessageW(g_pickerList,LB_SETTOPINDEX,0,0);
-    }
+    if (first>=0) { SendMessageW(g_pickerList,LB_SETCURSEL,first,0); SendMessageW(g_pickerList,LB_SETTOPINDEX,0,0); }
     SendMessageW(g_pickerList,WM_SETREDRAW,TRUE,0);
     InvalidateRect(g_pickerList,nullptr,TRUE);
     std::wstring status;
-    if (length) status=std::to_wstring(openMatches+closedMatches)+L" matches  \u00b7  ";
-    status+=std::to_wstring(openCount)+L" other window"+(openCount==1?L"":L"s")+L"  \u00b7  "+std::to_wstring(HistoryTabCount(entries))+L" closed";
-    status+=L"  \u00b7  limit "+std::to_wstring(limit);
+    if (length) status=std::to_wstring(openMatches+closedMatches)+L" matches \u00b7 ";
+    status+=std::to_wstring(openCount)+L" other \u00b7 "+std::to_wstring(HistoryTabCount(entries))+L" closed \u00b7 limit "+std::to_wstring(limit);
     SetWindowTextW(g_pickerStatus,status.c_str());
-    RedrawWindow(g_pickerStatus,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_UPDATENOW);
-    EnableWindow(g_pickerClear,!entries.empty());
-    EnableWindow(g_pickerRestoreAll,!entries.empty());
-    g_confirmClear=false;
-    SetWindowTextW(g_pickerClear,L"Clear history");
+    SetWindowTextW(g_pickerTabsView,(L"Closed tabs \u00b7 "+std::to_wstring(HistoryTabCount(entries))).c_str());
+    InvalidateRect(g_pickerWindowsView,nullptr,TRUE); InvalidateRect(g_pickerTabsView,nullptr,TRUE);
+    EnableWindow(g_pickerClear,!entries.empty()); EnableWindow(g_pickerRestoreAll,!entries.empty());
+    g_confirmClear=false; SetWindowTextW(g_pickerClear,L"Clear history");
 }
 
 // A failed disk update rolls back the deletion, so the UI never reports an
@@ -1185,12 +1249,12 @@ static void FitPickerHeight() {
     int contentHeight=0;
     for (const auto& row:g_pickerRows) contentHeight+=PickerRowHeight(row);
     if (contentHeight<PickerPx(48)) contentHeight=PickerPx(48);
-    if (contentHeight>PickerPx(334)) contentHeight=PickerPx(334);
+    if (contentHeight>PickerPx(360)) contentHeight=PickerPx(360);
     RECT window{}; GetWindowRect(g_pickerWindow,&window);
     MONITORINFO monitor{}; monitor.cbSize=sizeof(monitor);
     if (!GetMonitorInfoW(MonitorFromWindow(g_pickerWindow,MONITOR_DEFAULTTONEAREST),&monitor)) return;
     int width=window.right-window.left;
-    int height=PickerPx(130)+contentHeight;
+    int height=PickerPx(166)+contentHeight;
     int workHeight=monitor.rcWork.bottom-monitor.rcWork.top;
     if (height>workHeight) height=workHeight;
     int top=window.top;
@@ -1211,11 +1275,45 @@ static void RemovePickerHistory(bool all, uint64_t id) {
     else if (sessionOnly) SetWindowTextW(g_pickerStatus,L"Session history updated; disk unavailable.");
 }
 
-static void OpenPickerRow(HWND hwnd,size_t index) {
+static void RemovePickerRow(size_t index) {
+    if (index>=g_pickerRows.size()) return;
+    const auto row=g_pickerRows[index];
+    if (!PickerClosed(row) || !row.history) return;
+    if (row.kind==PickerRowKind::ClosedWindow) { RemovePickerHistory(false,row.history->id); return; }
+    bool sessionOnly=false;
+    bool ok=RemoveHistoryChild(*row.history,row.childIndex,sessionOnly);
+    PopulatePicker(); FitPickerHeight();
+    if (!ok) SetWindowTextW(g_pickerStatus,L"History changed or could not be saved.");
+    else if (sessionOnly) SetWindowTextW(g_pickerStatus,L"Session history updated; disk unavailable.");
+}
+
+static void TogglePickerGroup(size_t index) {
+    if (index>=g_pickerRows.size() || !PickerParent(g_pickerRows[index])) return;
+    const auto row=g_pickerRows[index];
+    int oldTop=static_cast<int>(SendMessageW(g_pickerList,LB_GETTOPINDEX,0,0));
+    if (row.kind==PickerRowKind::OpenWindow) {
+        if (!g_expandedOpen.erase(row.root)) g_expandedOpen.insert(row.root);
+    } else if (row.history) {
+        if (!g_expandedClosed.erase(row.history->id)) g_expandedClosed.insert(row.history->id);
+    }
+    PopulatePicker(); FitPickerHeight();
+    for (size_t i=0;i<g_pickerRows.size();++i) {
+        const auto& candidate=g_pickerRows[i];
+        if (candidate.kind==row.kind && (row.kind==PickerRowKind::OpenWindow?candidate.root==row.root:
+            candidate.history && row.history && candidate.history->id==row.history->id)) {
+            SendMessageW(g_pickerList,LB_SETCURSEL,i,0);
+            if (oldTop>=0 && static_cast<size_t>(oldTop)<=i) SendMessageW(g_pickerList,LB_SETTOPINDEX,oldTop,0);
+            break;
+        }
+    }
+}
+
+static void OpenPickerRow(HWND hwnd,size_t index,PickerAction action=PickerAction::Main) {
     if (!hwnd || !PickerRowActionable(index)) return;
     const auto row=g_pickerRows[index];
-    if (row.kind==PickerRowKind::OpenWindow) {
-        // Opening an existing window never touches persistent undo history.
+    if (action==PickerAction::Remove) { RemovePickerRow(index); return; }
+    if (PickerParent(row) && action==PickerAction::Main) { TogglePickerGroup(index); return; }
+    if (row.kind==PickerRowKind::OpenWindow || row.kind==PickerRowKind::OpenChild) {
         HWND target=row.root;
         if (!IsLiveExplorerWindow(target,row.process)) {
             g_pickerOpenWindows=CollectOtherWindows(g_pickerTarget);
@@ -1224,19 +1322,21 @@ static void OpenPickerRow(HWND hwnd,size_t index) {
         if (IsIconic(target)) ShowWindowAsync(target,SW_RESTORE);
         bool focused=SetForegroundWindow(target)!=FALSE;
         DestroyWindow(hwnd);
-        if (!focused && IsLiveExplorerWindow(target,row.process) && !SetForegroundWindow(target))
-            FlashWindow(target,TRUE);
+        if (!focused && IsLiveExplorerWindow(target,row.process) && !SetForegroundWindow(target)) FlashWindow(target,TRUE);
         return;
     }
-    g_selectedHistoryId=row.history.id;
+    if (!row.history) return;
+    g_selectedHistory=row.history;
+    g_selectedIsChild=row.kind==PickerRowKind::ClosedTab;
+    g_selectedChildIndex=row.childIndex;
     g_selectedTarget=g_pickerTarget;
     DestroyWindow(hwnd);
-    PostThreadMessageW(GetCurrentThreadId(),MSG_RESTORE_SELECTED,0,0);
+    if (!PostThreadMessageW(GetCurrentThreadId(),MSG_RESTORE_SELECTED,0,0)) g_selectedHistory.reset();
 }
-static void OpenPickerSelection(HWND hwnd) {
+static void OpenPickerSelection(HWND hwnd,PickerAction action=PickerAction::Main) {
     if (!g_pickerList || !hwnd) return;
     LRESULT selected=SendMessageW(g_pickerList,LB_GETCURSEL,0,0);
-    if (selected>=0) OpenPickerRow(hwnd,static_cast<size_t>(selected));
+    if (selected>=0) OpenPickerRow(hwnd,static_cast<size_t>(selected),action);
 }
 
 static void RestoreAllFromPicker(HWND hwnd) {
@@ -1252,32 +1352,39 @@ static void RestoreAllFromPicker(HWND hwnd) {
 }
 
 struct PickerHit {
-    int row = -1;
-    size_t token = 0;
-    bool remove = false;
+    int row=-1;
+    size_t token=0;
+    PickerAction action=PickerAction::None;
 };
 
-static PickerHit HitTestPicker(HWND hwnd, LPARAM lParam) {
-    POINT point{static_cast<short>(LOWORD(lParam)),
-                static_cast<short>(HIWORD(lParam))};
-    RECT client{};
-    GetClientRect(hwnd,&client);
+// Shared action rectangles keep click handling aligned with owner drawing at
+// every DPI, including child rows and scroll positions.
+static RECT PickerRemoveRect(const RECT& r) {
+    return {r.right-PickerPx(30),r.top+PickerPx(6),r.right-PickerPx(4),r.bottom-PickerPx(6)};
+}
+static RECT PickerPrimaryRect(const PickerRow& row,const RECT& r) {
+    int right=r.right-PickerPx(PickerClosed(row)?34:5);
+    int width=PickerPx(row.kind==PickerRowKind::ClosedWindow?93:row.kind==PickerRowKind::OpenChild?82:55);
+    int center=(r.top+r.bottom)/2;
+    return {right-width,center-PickerPx(12),right,center+PickerPx(12)};
+}
+static PickerHit HitTestPicker(HWND hwnd,LPARAM lParam) {
+    POINT point{static_cast<short>(LOWORD(lParam)),static_cast<short>(HIWORD(lParam))};
+    RECT client{}; GetClientRect(hwnd,&client);
     if (!PtInRect(&client,point)) return {};
-    // Use the same actual item rectangles that the owner-drawn list uses.
-    // LB_ITEMFROMPOINT returns a nearest item even outside its true bounds
-    // and can disagree with the visually drawn rows after scrolling.
-    LRESULT top = SendMessageW(hwnd,LB_GETTOPINDEX,0,0);
-    if (top < 0) return {};
-    for (size_t row=static_cast<size_t>(top);row<g_pickerRows.size();++row) {
+    LRESULT top=SendMessageW(hwnd,LB_GETTOPINDEX,0,0);
+    if (top<0) return {};
+    for (size_t index=static_cast<size_t>(top);index<g_pickerRows.size();++index) {
         RECT rect{};
-        if (SendMessageW(hwnd,LB_GETITEMRECT,row,reinterpret_cast<LPARAM>(&rect)) == LB_ERR)
-            break;
-        if (rect.top >= client.bottom) break;
+        if (SendMessageW(hwnd,LB_GETITEMRECT,index,reinterpret_cast<LPARAM>(&rect))==LB_ERR) break;
+        if (rect.top>=client.bottom) break;
         if (!PtInRect(&rect,point)) continue;
-        if (!PickerRowActionable(row)) return {};
-        RECT remove{rect.right-PickerPx(38),rect.top,rect.right,rect.bottom};
-        bool canRemove=g_pickerRows[row].kind==PickerRowKind::ClosedEntry;
-        return {static_cast<int>(row),row+1,canRemove && PtInRect(&remove,point)!=FALSE};
+        if (!PickerRowActionable(index)) return {};
+        const auto& row=g_pickerRows[index];
+        auto remove=PickerRemoveRect(rect),primary=PickerPrimaryRect(row,rect);
+        auto action=PickerClosed(row)&&PtInRect(&remove,point)?PickerAction::Remove:
+                    PtInRect(&primary,point)?PickerAction::Primary:PickerAction::Main;
+        return {static_cast<int>(index),index+1,action};
     }
     return {};
 }
@@ -1292,7 +1399,7 @@ static LRESULT CALLBACK PickerListProc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM l
                     RECT rect{}; GetClientRect(hwnd,&rect);
                     FillPickerRect(dc,rect,g_bg);
                     bool filtered=g_pickerSearch && GetWindowTextLengthW(g_pickerSearch)>0;
-                    PickerText(dc,filtered?L"No matching folders or windows":L"No other windows or closed tabs",
+                    PickerText(dc,filtered?L"No matching folders or windows":(g_pickerShowTabs?L"No closed tabs":L"No windows here. Try Closed tabs."),
                                rect,g_pickerFont,g_muted,DT_SINGLELINE|DT_CENTER|DT_VCENTER);
                     ReleaseDC(hwnd,dc);
                 }
@@ -1302,16 +1409,15 @@ static LRESULT CALLBACK PickerListProc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM l
         case WM_MOUSEMOVE: {
             PickerHit hit=HitTestPicker(hwnd,lParam);
             int row=hit.row;
-            bool remove=hit.remove;
-            if (row!=g_hoverRow || remove!=g_hoverRemove) {
-                g_hoverRow=row; g_hoverRemove=remove; InvalidateRect(hwnd,nullptr,FALSE);
+            if (row!=g_hoverRow || hit.action!=g_hoverAction) {
+                g_hoverRow=row; g_hoverAction=hit.action; InvalidateRect(hwnd,nullptr,FALSE);
             }
             TRACKMOUSEEVENT event{sizeof(event),TME_LEAVE,hwnd,0};
             TrackMouseEvent(&event);
             break;
         }
         case WM_MOUSELEAVE:
-            g_hoverRow=-1; g_hoverRemove=false; InvalidateRect(hwnd,nullptr,FALSE);
+            g_hoverRow=-1; g_hoverAction=PickerAction::None; InvalidateRect(hwnd,nullptr,FALSE);
             break;
         case WM_LBUTTONDOWN: {
             PickerHit hit=HitTestPicker(hwnd,lParam);
@@ -1319,8 +1425,8 @@ static LRESULT CALLBACK PickerListProc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM l
                 // Pin the actual row token before selection can scroll.
                 // PopulatePicker clears the token when the row model changes.
                 g_pressedToken=hit.token;
-                g_pressedRemove=hit.remove;
-                if(!hit.remove) {
+                g_pressedAction=hit.action;
+                if(hit.action!=PickerAction::Remove) {
                     SetFocus(hwnd);
                     SendMessageW(hwnd,LB_SETCURSEL,hit.row,0);
                 }
@@ -1333,17 +1439,14 @@ static LRESULT CALLBACK PickerListProc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM l
         case WM_LBUTTONUP:
             if(g_pressedToken) {
                 const size_t pressed=g_pressedToken;
-                const bool remove=g_pressedRemove;
+                const auto action=g_pressedAction;
                 const PickerHit hit=HitTestPicker(hwnd,lParam);
                 g_pressedToken=0;
                 if(GetCapture()==hwnd) ReleaseCapture();
                 // If content or scroll position changed mid-click, do nothing.
                 // Never act on a different entry or on the selected row.
-                if(pressed==hit.token && remove==hit.remove && PickerRowActionable(static_cast<size_t>(hit.row))) {
-                    const auto& row=g_pickerRows[static_cast<size_t>(hit.row)];
-                    if(remove && row.kind==PickerRowKind::ClosedEntry) RemovePickerHistory(false,row.history.id);
-                    else if (!remove) OpenPickerRow(g_pickerWindow,static_cast<size_t>(hit.row));
-                }
+                if (pressed==hit.token && action==hit.action && PickerRowActionable(static_cast<size_t>(hit.row)))
+                    OpenPickerRow(g_pickerWindow,static_cast<size_t>(hit.row),action);
                 return 0;
             }
             break;
@@ -1352,9 +1455,16 @@ static LRESULT CALLBACK PickerListProc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM l
         case WM_KEYDOWN:
             if(wParam==VK_DELETE) {
                 LRESULT selected=SendMessageW(hwnd,LB_GETCURSEL,0,0);
-                if(selected>=0 && static_cast<size_t>(selected)<g_pickerRows.size() &&
-                   g_pickerRows[selected].kind==PickerRowKind::ClosedEntry)
-                    RemovePickerHistory(false,g_pickerRows[selected].history.id);
+                if (selected>=0) RemovePickerRow(static_cast<size_t>(selected));
+                return 0;
+            }
+            if (wParam==VK_SPACE) { OpenPickerSelection(g_pickerWindow,PickerAction::Primary); return 0; }
+            if (wParam==VK_LEFT || wParam==VK_RIGHT) {
+                LRESULT selected=SendMessageW(hwnd,LB_GETCURSEL,0,0);
+                if (selected>=0 && PickerRowActionable(static_cast<size_t>(selected))) {
+                    const auto& row=g_pickerRows[selected];
+                    if (PickerParent(row) && row.expanded!=(wParam==VK_RIGHT)) TogglePickerGroup(static_cast<size_t>(selected));
+                }
                 return 0;
             }
             if (wParam==VK_UP || wParam==VK_DOWN || wParam==VK_HOME || wParam==VK_END) {
@@ -1387,45 +1497,46 @@ static void DrawPickerRow(const DRAWITEMSTRUCT& item) {
     FillPickerRect(item.hDC,r,g_bg);
     if (row.kind==PickerRowKind::Header) {
         RECT label{r.left+PickerPx(8),r.top,r.right-PickerPx(8),r.bottom};
-        PickerText(item.hDC,row.title,label,g_pickerSmallFont,g_muted,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
-        return;
+        PickerText(item.hDC,row.title,label,g_pickerSmallFont,g_muted,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS); return;
     }
-    bool open=row.kind==PickerRowKind::OpenWindow;
+    bool parent=PickerParent(row),closed=PickerClosed(row);
     bool selected=(item.itemState&ODS_SELECTED)!=0;
     bool hover=static_cast<int>(item.itemID)==g_hoverRow;
     RECT tile=r; tile.top+=PickerPx(1); tile.bottom-=PickerPx(1); tile.right-=PickerPx(1);
-    if (selected || hover) {
-        COLORREF fill=selected?g_selected:g_hover;
-        RoundPickerRect(item.hDC,tile,fill,fill,PickerPx(10));
+    if (row.indented) tile.left+=PickerPx(19);
+    if (selected || hover || (parent && row.expanded)) {
+        COLORREF fill=selected||row.expanded?g_selected:g_hover;
+        RoundPickerRect(item.hDC,tile,fill,fill,PickerPx(8));
     }
-    COLORREF mainColor=selected?g_selectedText:g_text;
-    COLORREF detailColor=selected?g_selectedText:g_muted;
-    int icon=PickerPx(24);
-    int iconY=open?r.top+PickerPx(7):(r.top+r.bottom-icon)/2;
-    if (open || row.history.window) {
-        RECT windowIcon{r.left+PickerPx(8),iconY+PickerPx(2),r.left+PickerPx(34),iconY+icon-PickerPx(2)};
-        RoundPickerRect(item.hDC,windowIcon,g_searchBg,g_muted,PickerPx(4));
-        RECT line{windowIcon.left+PickerPx(2),windowIcon.top+PickerPx(6),windowIcon.right-PickerPx(2),windowIcon.top+PickerPx(7)};
-        FillPickerRect(item.hDC,line,g_muted);
-    } else if (g_folderIcon) DrawIconEx(item.hDC,r.left+PickerPx(9),iconY,g_folderIcon,icon,icon,0,nullptr,DI_NORMAL);
-    RECT title{r.left+PickerPx(42),r.top+PickerPx(6),r.right-PickerPx(42),r.top+PickerPx(25)};
-    PickerText(item.hDC,row.title,title,g_pickerFont,mainColor,DT_SINGLELINE|DT_END_ELLIPSIS|DT_VCENTER);
-    RECT action{r.right-PickerPx(36),r.top+PickerPx(4),r.right-PickerPx(4),r.top+PickerPx(40)};
-    if (open) {
-        for (size_t i=0;i<row.details.size();++i) {
-            int y=r.top+PickerPx(26+17*static_cast<int>(i));
-            RECT detail{title.left,y,title.right,y+PickerPx(16)};
-            PickerText(item.hDC,L"\u2022  "+row.details[i],detail,g_pickerSmallFont,detailColor,DT_SINGLELINE|DT_END_ELLIPSIS|DT_VCENTER);
+    COLORREF mainColor=selected?g_selectedText:g_text, detailColor=selected?g_selectedText:g_muted;
+    if (parent) {
+        int x=r.left+PickerPx(12),y=(r.top+r.bottom)/2,d=PickerPx(3);
+        HPEN pen=CreatePen(PS_SOLID,PickerPx(1),detailColor);
+        if (pen) {
+            auto old=SelectObject(item.hDC,pen);
+            if (row.expanded) { MoveToEx(item.hDC,x-d,y-d,nullptr); LineTo(item.hDC,x,y); LineTo(item.hDC,x+d+1,y-d-1); }
+            else { MoveToEx(item.hDC,x-d,y-d,nullptr); LineTo(item.hDC,x,y); LineTo(item.hDC,x-d-1,y+d+1); }
+            SelectObject(item.hDC,old); DeleteObject(pen);
         }
-        // Switch affordance instead of a delete X. Entire open row switches.
-        PickerText(item.hDC,L"\u2197",action,g_pickerFont,g_accent,DT_SINGLELINE|DT_CENTER|DT_VCENTER);
-    } else {
-        RECT detail{title.left,r.top+PickerPx(26),title.right,r.bottom-PickerPx(4)};
-        PickerText(item.hDC,EntryDetails(row.history),detail,g_pickerSmallFont,detailColor,
-            DT_SINGLELINE|(row.history.window?DT_END_ELLIPSIS:DT_PATH_ELLIPSIS)|DT_VCENTER);
-        action.top=r.top+PickerPx(10); action.bottom=r.bottom-PickerPx(10);
-        if (hover && g_hoverRemove) RoundPickerRect(item.hDC,action,g_bg,g_border,PickerPx(8));
-        DrawPickerX(item.hDC,action,detailColor);
+    }
+    int icon=PickerPx(parent?25:19);
+    int iconX=r.left+PickerPx(parent?23:row.indented?31:8);
+    HICON image=parent?(g_explorerIcon?g_explorerIcon:g_folderIcon):
+        (IsThisPCPath(row.path)&&g_computerIcon?g_computerIcon:g_folderIcon);
+    if (image) DrawIconEx(item.hDC,iconX,(r.top+r.bottom-icon)/2,image,icon,icon,0,nullptr,DI_NORMAL);
+    auto primary=PickerPrimaryRect(row,r),remove=PickerRemoveRect(r);
+    RECT title{iconX+icon+PickerPx(7),r.top+PickerPx(parent?6:3),primary.left-PickerPx(6),r.top+PickerPx(parent?26:22)};
+    RECT detail{title.left,title.bottom,title.right,r.bottom-PickerPx(4)};
+    PickerText(item.hDC,row.title,title,g_pickerFont,mainColor,DT_SINGLELINE|DT_END_ELLIPSIS|DT_VCENTER);
+    PickerText(item.hDC,row.detail,detail,g_pickerSmallFont,detailColor,DT_SINGLELINE|DT_END_ELLIPSIS|DT_VCENTER);
+    if (parent || (hover && g_hoverAction==PickerAction::Primary))
+        RoundPickerRect(item.hDC,primary,g_bg,g_border,PickerPx(5));
+    const wchar_t* label=row.kind==PickerRowKind::ClosedWindow?L"Restore window":
+        row.kind==PickerRowKind::ClosedTab?L"Restore":row.kind==PickerRowKind::OpenChild?L"Switch window":L"Switch";
+    PickerText(item.hDC,label,primary,g_pickerSmallFont,g_accent,DT_SINGLELINE|DT_CENTER|DT_VCENTER);
+    if (closed) {
+        if (hover && g_hoverAction==PickerAction::Remove) RoundPickerRect(item.hDC,remove,g_bg,g_border,PickerPx(6));
+        DrawPickerX(item.hDC,remove,detailColor);
     }
     if ((item.itemState&ODS_FOCUS) && GetFocus()==g_pickerList) {
         RECT focus=tile; InflateRect(&focus,-PickerPx(2),-PickerPx(2)); DrawFocusRect(item.hDC,&focus);
@@ -1436,20 +1547,20 @@ static void DrawPickerButton(const DRAWITEMSTRUCT& item) {
     RECT r=item.rcItem;
     bool disabled=(item.itemState&ODS_DISABLED)!=0;
     bool pressed=(item.itemState&ODS_SELECTED)!=0;
-    bool active=item.CtlID==ID_RESTORE_ALL && !disabled;
-    COLORREF fill=pressed?g_hover:g_bg;
-    COLORREF line=active?g_border:fill;
-    if(item.CtlID==ID_CLEAR && g_confirmClear) line=g_accent;
-    FillPickerRect(item.hDC,r,g_bg);
-    RoundPickerRect(item.hDC,r,fill,line,PickerPx(8));
-    if(item.CtlID==IDCANCEL) DrawPickerX(item.hDC,r,g_muted);
+    bool segment=item.CtlID==ID_WINDOWS_VIEW || item.CtlID==ID_TABS_VIEW;
+    bool activeSegment=segment && (g_pickerShowTabs==(item.CtlID==ID_TABS_VIEW));
+    COLORREF fill=pressed?g_hover:(segment&&!activeSegment?g_searchBg:g_bg);
+    COLORREF line=segment&&!activeSegment?fill:g_border;
+    if (item.CtlID==ID_CLEAR && g_confirmClear) line=g_accent;
+    FillPickerRect(item.hDC,r,segment?g_searchBg:g_bg);
+    RoundPickerRect(item.hDC,r,fill,line,PickerPx(7));
+    if (item.CtlID==IDCANCEL) DrawPickerX(item.hDC,r,disabled?g_muted:g_accent);
     else {
         wchar_t text[128]{}; GetWindowTextW(item.hwndItem,text,ARRAYSIZE(text));
-        PickerText(item.hDC,text,r,g_pickerSmallFont,
-                   disabled?g_muted:(active?g_accent:g_text),
-                   DT_SINGLELINE|DT_CENTER|DT_VCENTER);
+        COLORREF color=disabled?g_muted:segment&&!activeSegment?g_text:g_accent;
+        PickerText(item.hDC,text,r,g_pickerSmallFont,color,DT_SINGLELINE|DT_CENTER|DT_VCENTER|DT_END_ELLIPSIS);
     }
-    if(item.itemState&ODS_FOCUS) { InflateRect(&r,-2,-2); DrawFocusRect(item.hDC,&r); }
+    if (item.itemState&ODS_FOCUS) { InflateRect(&r,-2,-2); DrawFocusRect(item.hDC,&r); }
 }
 
 static LRESULT CALLBACK PickerWndProc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM lParam) {
@@ -1465,6 +1576,19 @@ static LRESULT CALLBACK PickerWndProc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM lP
             if(SHGetFileInfoW(L"Folder",FILE_ATTRIBUTE_DIRECTORY,&info,sizeof(info),
                               SHGFI_USEFILEATTRIBUTES|SHGFI_ICON|SHGFI_SMALLICON))
                 g_folderIcon=info.hIcon;
+            wchar_t winDir[MAX_PATH]{};
+            UINT dirLen=GetWindowsDirectoryW(winDir,ARRAYSIZE(winDir));
+            if (dirLen && dirLen<ARRAYSIZE(winDir)) {
+                std::wstring exe=std::wstring(winDir)+L"\\explorer.exe";
+                ExtractIconExW(exe.c_str(),0,&g_explorerIcon,nullptr,1);
+            }
+            PIDLIST_ABSOLUTE pc=nullptr;
+            if (SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_ComputerFolder,0,nullptr,&pc)) && pc) {
+                SHFILEINFOW pcInfo{};
+                if (SHGetFileInfoW(reinterpret_cast<LPCWSTR>(pc),0,&pcInfo,sizeof(pcInfo),SHGFI_PIDL|SHGFI_ICON|SHGFI_SMALLICON))
+                    g_computerIcon=pcInfo.hIcon;
+            }
+            CoTaskMemFree(pc);
             auto add=[&](const wchar_t* cls,const wchar_t* label,DWORD style,int id)->HWND{
                 return CreateWindowExW(0,cls,label,WS_CHILD|WS_VISIBLE|style,
                     0,0,1,1,hwnd,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),instance,nullptr);
@@ -1472,12 +1596,14 @@ static LRESULT CALLBACK PickerWndProc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM lP
             g_pickerClear=add(L"BUTTON",L"Clear history",WS_TABSTOP|BS_OWNERDRAW,ID_CLEAR);
             g_pickerClose=add(L"BUTTON",L"Close",WS_TABSTOP|BS_OWNERDRAW,IDCANCEL);
             g_pickerSearch=add(L"EDIT",L"",WS_TABSTOP|ES_AUTOHSCROLL,ID_SEARCH);
+            g_pickerWindowsView=add(L"BUTTON",L"Windows",WS_TABSTOP|BS_OWNERDRAW,ID_WINDOWS_VIEW);
+            g_pickerTabsView=add(L"BUTTON",L"Closed tabs",WS_TABSTOP|BS_OWNERDRAW,ID_TABS_VIEW);
             g_pickerList=add(L"LISTBOX",L"",WS_TABSTOP|WS_VSCROLL|LBS_NOTIFY|
                              LBS_NOINTEGRALHEIGHT|LBS_OWNERDRAWVARIABLE|LBS_HASSTRINGS,ID_LIST);
             g_pickerStatus=add(L"STATIC",L"",SS_LEFT|SS_ENDELLIPSIS,0);
             g_pickerRestoreAll=add(L"BUTTON",L"Restore all",WS_TABSTOP|BS_OWNERDRAW,ID_RESTORE_ALL);
             if(!g_pickerSearch||!g_pickerList||!g_pickerStatus||!g_pickerClear||
-               !g_pickerRestoreAll||!g_pickerClose) return -1;
+               !g_pickerRestoreAll||!g_pickerClose||!g_pickerWindowsView||!g_pickerTabsView) return -1;
             g_pickerListOriginal=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
                 g_pickerList,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(PickerListProc)));
             if(!g_pickerListOriginal) return -1;
@@ -1506,6 +1632,8 @@ static LRESULT CALLBACK PickerWndProc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM lP
                 MoveToEx(dc,x+d,y+d,nullptr); LineTo(dc,x+d+PickerPx(4),y+d+PickerPx(4));
                 SelectObject(dc,oldBrush); SelectObject(dc,oldPen); DeleteObject(pen);
             }
+            RECT segment{PickerPx(12),PickerPx(83),r.right-PickerPx(12),PickerPx(114)};
+            RoundPickerRect(dc,segment,g_searchBg,g_border,PickerPx(8));
             RECT divider{PickerPx(12),r.bottom-PickerPx(42),r.right-PickerPx(12),r.bottom-PickerPx(42)+1};
             FillPickerRect(dc,divider,g_border);
             EndPaint(hwnd,&ps); return 0;
@@ -1535,6 +1663,10 @@ static LRESULT CALLBACK PickerWndProc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM lP
             return reinterpret_cast<LRESULT>(g_pickerBgBrush);
         case WM_COMMAND:
             if(LOWORD(wParam)==ID_SEARCH && HIWORD(wParam)==EN_CHANGE) { PopulatePicker(); return 0; }
+            if ((LOWORD(wParam)==ID_WINDOWS_VIEW || LOWORD(wParam)==ID_TABS_VIEW) && HIWORD(wParam)==BN_CLICKED) {
+                g_pickerShowTabs=LOWORD(wParam)==ID_TABS_VIEW;
+                PopulatePicker(); FitPickerHeight(); return 0;
+            }
             if(LOWORD(wParam)==IDOK) { OpenPickerSelection(hwnd); return 0; }
             if(LOWORD(wParam)==ID_RESTORE_ALL && HIWORD(wParam)==BN_CLICKED) { RestoreAllFromPicker(hwnd); return 0; }
             if(LOWORD(wParam)==ID_CLEAR && HIWORD(wParam)==BN_CLICKED) {
@@ -1557,7 +1689,7 @@ static LRESULT CALLBACK PickerWndProc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM lP
         case WM_NCDESTROY:
             g_pickerWindow=nullptr; g_pickerTarget=nullptr;
             g_pickerSearch=g_pickerList=g_pickerStatus=nullptr;
-            g_pickerClear=g_pickerRestoreAll=g_pickerClose=nullptr;
+            g_pickerClear=g_pickerRestoreAll=g_pickerClose=g_pickerWindowsView=g_pickerTabsView=nullptr;
             g_pickerRows.clear(); g_pickerOpenWindows.clear(); g_pickerListOriginal=nullptr;
             g_hoverRow=-1; g_pressedToken=0; g_confirmClear=false;
             if(g_pickerFont) DeleteObject(g_pickerFont);
@@ -1566,6 +1698,9 @@ static LRESULT CALLBACK PickerWndProc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM lP
             if(g_pickerBgBrush) DeleteObject(g_pickerBgBrush);
             if(g_pickerSearchBrush) DeleteObject(g_pickerSearchBrush);
             if(g_folderIcon) DestroyIcon(g_folderIcon);
+            if(g_explorerIcon) DestroyIcon(g_explorerIcon);
+            if(g_computerIcon) DestroyIcon(g_computerIcon);
+            g_explorerIcon=g_computerIcon=nullptr;
             g_pickerFont=g_pickerSmallFont=g_pickerTitleFont=nullptr;
             g_pickerBgBrush=g_pickerSearchBrush=nullptr; g_folderIcon=nullptr;
             break;
@@ -1591,7 +1726,16 @@ static void ShowHistoryPicker(HWND target) {
     if(!GetMonitorInfoW(MonitorFromWindow(target,MONITOR_DEFAULTTONEAREST),&monitor))
         monitor.rcWork=anchor;
     g_pickerOpenWindows=CollectOtherWindows(target);
-    int width=PickerPx(440),height=PickerPx(178);
+    g_expandedOpen.clear(); g_expandedClosed.clear();
+    // Retain the selected segment between openings, so repeated individual
+    // recoveries don't force the user to switch views again.
+    { std::lock_guard<std::mutex> lk(g_mutex);
+      bool hasClosedWindow=false;
+      for (auto it=g_closedTabStack.rbegin();it!=g_closedTabStack.rend();++it)
+          if (it->window) { g_expandedClosed.insert(it->id); hasClosedWindow=true; break; }
+      if (!hasClosedWindow && g_pickerOpenWindows.empty() && !g_closedTabStack.empty()) g_pickerShowTabs=true;
+    }
+    int width=PickerPx(440),height=PickerPx(214);
     int workWidth=monitor.rcWork.right-monitor.rcWork.left;
     int workHeight=monitor.rcWork.bottom-monitor.rcWork.top;
     if(width>workWidth) width=workWidth;
@@ -1770,12 +1914,14 @@ static DWORD WINAPI RestoreThread(LPVOID) {
         if (!msg.hwnd && msg.message == MSG_RESTORE_SELECTED) {
             RefreshSettings();
             HWND target = g_selectedTarget;
-            uint64_t id = g_selectedHistoryId;
-            g_selectedTarget = nullptr;
-            g_selectedHistoryId = 0;
-            if (target && IsWindow(target)) {
+            auto history=std::move(g_selectedHistory);
+            bool child=g_selectedIsChild;
+            size_t index=g_selectedChildIndex;
+            g_selectedTarget=nullptr;
+            if (history && target && IsWindow(target)) {
                 SetForegroundWindow(target);
-                RestoreHistoryEntry(id, target);
+                if (child) RestoreHistoryChild(*history,index,target);
+                else RestoreHistoryEntry(history->id,target);
             }
             continue;
         }
