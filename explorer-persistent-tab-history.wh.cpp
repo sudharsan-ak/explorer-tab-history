@@ -2,7 +2,7 @@
 // @id              explorer-persistent-tab-history
 // @name            Explorer Persistent Tab History
 // @description     Persistent closed-tab history, restore modes and a searchable history picker
-// @version         0.4.3
+// @version         0.4.4
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak
 // @license         MIT
@@ -24,9 +24,10 @@ or use Restore all to reopen the saved history and dismiss the flyout.
 Clear history requires a second confirmation click.
 
 History is saved locally and survives restarting Explorer or Windows.
-History retains unique folder locations, newest closure first. Restoring
-skips locations already open in the target Explorer window.
-The configurable history limit defaults to 100 unique locations.
+By default, history retains unique folder locations, newest closure first,
+and skips locations already open in the target Explorer window. Enable
+Allow duplicate tabs to remember and restore individual duplicate closures.
+The configurable history limit defaults to 100 entries.
 
 History file: %LOCALAPPDATA%\ExplorerTabHistory\history.json
 
@@ -43,6 +44,9 @@ Disable the original mod before enabling this one.
 - restoreAll: false
   $name: Restore all closed tabs
   $description: Ctrl+Shift+T reopens all saved tabs instead of just the most recently closed one.
+- allowDuplicateTabs: false
+  $name: Allow duplicate tabs
+  $description: Save and restore each closed tab separately, even when its location is already open. Turning this off removes older duplicate history entries.
 */
 // ==/WindhawkModSettings==
 
@@ -93,6 +97,7 @@ static std::vector<HistoryEntry> g_closedTabStack;
 static uint64_t g_nextHistoryId = 1;
 static size_t g_historyLimit = 100;
 static std::atomic_bool g_restoreAll{false};
+static std::atomic_bool g_allowDuplicateTabs{false};
 static std::atomic_bool g_restoreAllPending{false};
 static constexpr UINT MSG_RESTORE = WM_APP + 1;
 static constexpr UINT MSG_HISTORY_PICKER = WM_APP + 2;
@@ -141,12 +146,27 @@ static bool SameLocation(const std::wstring& a, const std::wstring& b) {
 
 static void RememberClosedLocationLocked(const std::wstring& path) {
     if (path.empty()) return;
-    // One entry per location, most recently closed last. Removing the old ID
-    // also prevents a stale picker click from acting on the new closure.
-    g_closedTabStack.erase(std::remove_if(g_closedTabStack.begin(), g_closedTabStack.end(),
-        [&](const HistoryEntry& item) { return SameLocation(item.path, path); }),
-        g_closedTabStack.end());
+    if (!g_allowDuplicateTabs) {
+        // One entry per location, most recently closed last. Removing the old ID
+        // also prevents a stale picker click from acting on the new closure.
+        g_closedTabStack.erase(std::remove_if(g_closedTabStack.begin(), g_closedTabStack.end(),
+            [&](const HistoryEntry& item) { return SameLocation(item.path, path); }),
+            g_closedTabStack.end());
+    }
     g_closedTabStack.push_back({g_nextHistoryId++, path});
+}
+
+// Preserve existing IDs and the newest occurrence so an open picker never
+// accidentally operates on another row when switching to unique mode.
+static void RemoveDuplicateHistoryLocked() {
+    std::vector<HistoryEntry> newestFirst;
+    for (auto it=g_closedTabStack.rbegin(); it!=g_closedTabStack.rend(); ++it) {
+        if (!std::any_of(newestFirst.begin(),newestFirst.end(),
+            [&](const HistoryEntry& other){return SameLocation(it->path,other.path);}))
+            newestFirst.push_back(*it);
+    }
+    std::reverse(newestFirst.begin(),newestFirst.end());
+    g_closedTabStack=std::move(newestFirst);
 }
 
 static void TrimHistoryLocked() {
@@ -277,6 +297,7 @@ static bool SaveHistoryLocked() {
 static void LoadHistoryLocked() {
     g_historyLimit = ReadHistoryLimit();
     g_restoreAll = Wh_GetIntSetting(L"restoreAll") != 0;
+    g_allowDuplicateTabs = Wh_GetIntSetting(L"allowDuplicateTabs") != 0;
     PWSTR local = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local)) ||
         !local) {
@@ -321,8 +342,8 @@ static void LoadHistoryLocked() {
         Wh_Log(L"History: invalid file; keeping it untouched, using session history.");
         return;
     }
-    // Migrate existing paths-only files in place, keeping the most recent
-    // occurrence of each location and preserving order of other locations.
+    // Load each closure or deduplicate older occurrences depending on the
+    // saved setting. Preserve chronological order of the retained entries.
     for (const auto& path : paths) RememberClosedLocationLocked(path);
     g_historyWritable = true;
     TrimHistoryLocked();
@@ -455,9 +476,11 @@ static bool OpenAsTab(HWND hwndExplorer, const std::wstring& path) {
     if (!valid) return false;
     // A location already open in this Explorer window needs no extra tab.
     // Do not skip tabs in other Explorer windows.
-    for (const auto& t : before) {
-        if (GetAncestor(t.hwnd, GA_ROOT) == hwndExplorer && SameLocation(t.path, path))
-            return true;
+    if (!g_allowDuplicateTabs) {
+        for (const auto& t : before) {
+            if (GetAncestor(t.hwnd, GA_ROOT) == hwndExplorer && SameLocation(t.path, path))
+                return true;
+        }
     }
     auto existed = [&](HWND hwnd) {
         return std::any_of(before.begin(), before.end(),
@@ -1641,7 +1664,9 @@ void Wh_ModSettingsChanged() {
     std::lock_guard<std::mutex> lk(g_mutex);
     g_historyLimit = ReadHistoryLimit();
     g_restoreAll = Wh_GetIntSetting(L"restoreAll") != 0;
+    g_allowDuplicateTabs = Wh_GetIntSetting(L"allowDuplicateTabs") != 0;
     size_t before = g_closedTabStack.size();
+    if (!g_allowDuplicateTabs) RemoveDuplicateHistoryLocked();
     TrimHistoryLocked();
     if (before != g_closedTabStack.size()) SaveHistoryLocked();
 }

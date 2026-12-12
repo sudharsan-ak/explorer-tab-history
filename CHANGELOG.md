@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.4 (development)
+
+- Add **Allow duplicate tabs** setting. Off preserves unique-location behavior; on restores each closed tab independently, including duplicate locations.
+- When disabling duplicate mode, retain the newest occurrence of each location and persist the deduplicated history.
+
 ## 0.4.3 (development)
 
 - Store one history entry per unique folder location, keeping the latest closure. Normalize case, slashes and non-root trailing separators for comparisons.
