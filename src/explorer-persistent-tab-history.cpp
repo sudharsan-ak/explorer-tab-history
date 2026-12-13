@@ -2,7 +2,7 @@
 // @id              explorer-persistent-tab-history
 // @name            Explorer Persistent Tab History
 // @description     Persistent tab and window history with optional session restoration
-// @version         0.6.0
+// @version         0.6.1
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak
 // @license         MIT

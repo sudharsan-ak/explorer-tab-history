@@ -2,7 +2,7 @@
 // @id              explorer-persistent-tab-history
 // @name            Explorer Persistent Tab History
 // @description     Persistent tab and window history with optional session restoration
-// @version         0.6.0
+// @version         0.6.1
 // @author          sudharsan-ak
 // @github          https://github.com/sudharsan-ak
 // @license         MIT
@@ -2754,25 +2754,27 @@ struct Factory : winrt::implements<Factory, ::IClassFactory> {
         *out = nullptr;
         if (outer) return CLASS_E_NOAGGREGATION;
         if (!enabled || stopping) return E_ABORT;
-        try { return winrt::make_self<Tap>()->as<::IObjectWithSite>()->QueryInterface(iid, out); }
+        try { return winrt::make_self<Tap>().as<::IObjectWithSite>()->QueryInterface(iid, out); }
         catch (...) { return winrt::to_hresult(); }
     }
     HRESULT STDMETHODCALLTYPE LockServer(BOOL) noexcept override { return S_OK; }
 };
 
+BOOL CALLBACK FindOwnExplorerWindow(HWND hwnd, LPARAM data) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    wchar_t cls[40]{};
+    if (pid == GetCurrentProcessId() && GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) &&
+        wcscmp(cls,L"CabinetWClass") == 0) {
+        *reinterpret_cast<BOOL*>(data) = TRUE;
+        return FALSE;
+    }
+    return TRUE;
+}
+
 bool OwnExplorerWindow() {
     BOOL found = FALSE;
-    EnumWindows([](HWND hwnd, LPARAM data) -> BOOL {
-        DWORD pid = 0;
-        GetWindowThreadProcessId(hwnd, &pid);
-        wchar_t cls[40]{};
-        if (pid == GetCurrentProcessId() && GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) &&
-            wcscmp(cls,L"CabinetWClass") == 0) {
-            *reinterpret_cast<BOOL*>(data) = TRUE;
-            return FALSE;
-        }
-        return TRUE;
-    }, reinterpret_cast<LPARAM>(&found));
+    EnumWindows(FindOwnExplorerWindow, reinterpret_cast<LPARAM>(&found));
     return found;
 }
 
@@ -2909,15 +2911,24 @@ void Stop() {
 }
 } // namespace native_groups
 
+// combaseapi.h declares this name without the export attribute. Keep the
+// explicit export required by the XAML diagnostics loader.
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdll-attribute-on-redeclaration"
+#endif
 extern "C" __declspec(dllexport) HRESULT WINAPI DllGetClassObject(
     REFCLSID clsid, REFIID iid, void** out) {
     if (!out) return E_POINTER;
     *out=nullptr;
     if (!IsEqualCLSID(clsid,native_groups::kTapClass)) return CLASS_E_CLASSNOTAVAILABLE;
     if (!native_groups::enabled || native_groups::stopping) return E_ABORT;
-    try { return winrt::make_self<native_groups::Factory>()->as<::IClassFactory>()->QueryInterface(iid,out); }
+    try { return winrt::make_self<native_groups::Factory>().as<::IClassFactory>()->QueryInterface(iid,out); }
     catch (...) { return winrt::to_hresult(); }
 }
+#ifdef __clang__
+#pragma clang diagnostic pop
+#endif
 #endif
 
 static void ApplyNativeGroupsSetting() {
