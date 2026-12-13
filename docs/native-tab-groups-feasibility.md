@@ -1,6 +1,6 @@
 # Native tab groups: feasibility and acceptance plan
 
-Status: experimental, not implemented. Stable v0.5.3 remains unchanged.
+Status: Stage 1 experimental UI source is available on this branch (v0.6.0). Stable v0.5.3 remains unchanged. Windows compilation and runtime verification are pending.
 
 ## Agreed behavior
 
@@ -49,3 +49,18 @@ No production source or settings change is included at this gate. Do not merge o
 - These tests establish manual visibility and header insertion feasibility on the tested machine, not production hook reliability or inline per-group header placement. Windows build and Windhawk version still need recording.
 
 - A temporary left `Margin` on the inactive Assignments `TabViewItem` (90, 200 and 350 DIPs) created successively wider gaps before that real tab. This is a candidate space-reservation mechanism for an independent inline group control, not proof of control insertion. The largest gap visibly pushed tabs toward the caption controls; overflow, sizing, scrolling, hit testing, drag/reorder and maintaining the group anchor when its member tabs are collapsed must be tested. Clear the temporary Margin and TabStripHeader overrides before detaching UWPSpy.
+
+## Stage 1 experimental build (v0.6.0)
+
+- One existing source file, default-off `enableTabGroups` setting. The existing tool process and its history/session/picker implementation are unchanged. The optional UI bridge starts only in real Explorer processes with the flag enabled, and waits for a local Explorer window and loaded WinUI runtime.
+- The bridge uses XAML diagnostics to discover native `TabView` instances and marshals refresh/cleanup to the UI-owning thread. It does not overwrite existing header/margin values. A native dropdown includes a disabled preview menu item; an inert `Sample` marker is placed in a reserved gap before the second visible tab, only when the layout is suitable (two to four tabs and sufficient room). No real groups or collapse behavior are implemented yet. Unsupported layouts or unavailable SDK headers should leave the normal UI alone.
+- Prototype limitation: a single diagnostics core per real Explorer process is observed. Separate processes can attach independently; additional UI threads, detach/re-attach and coexistence with other diagnostics consumers are not yet proven. Cleanup timeout retains an extra DLL reference rather than risking calls into unloaded code; restarting Explorer may be required for a fresh test.
+- Local validation: existing five portable model-test executables passed; source comparison confirms the history/session/picker subsystem is unchanged; both XAML fragments parse as XML. No Windows SDK or Windhawk runtime is available here, so this is not a compile-tested Windows build.
+
+### Local Windows verification
+
+1. Undo the UWPSpy Margin and TabStripHeader overrides and close its diagnostics session; if necessary restart Explorer after active file operations have finished. Temporarily disable other Explorer styling mods which attach XAML diagnostics. Save the stable v0.5.3 source before replacing it with the branch build.
+2. Compile and run in Windhawk with Enable tab groups off. Test Ctrl+Shift+T/Y and ordinary tab navigation. No Groups preview should appear.
+3. Open a wide Explorer window with two or three tabs. Enable tab groups, save settings and allow a few seconds. Expect the Groups button and a menu with a disabled preview item. Expect the Sample chip in the gap before the second tab only if the layout is eligible. Share a screenshot and Windhawk error/log output on failure.
+4. Resize the window, add/close tabs, switch tabs and open a second Explorer window. Ensure no extra navigation tab, overlapping controls, duplicate buttons or loss of existing behavior. Toggle the flag off and save. Group controls and added margins should disappear without closing or reopening tabs. Toggle on again to test reattachment.
+5. Only proceed to actual group operations after native attachment, lifecycle, clean disable and restoration regression checks pass. Do not merge this experimental branch yet.
