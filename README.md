@@ -4,7 +4,7 @@ A Windhawk mod for Windows 11 File Explorer. The goal is browser-style closed-ta
 
 ## Current status
 
-Development version (v0.5.3). Chrome-style undo history now distinguishes closing one tab from closing an entire Explorer window.
+Stable v0.5.3 distinguishes closing one tab from closing an entire Explorer window. This experimental branch (v0.6.0) adds a default-off native tab-groups UI preview; creating or saving actual groups is not implemented yet. See the [Stage 1 test plan](docs/native-tab-groups-feasibility.md).
 
 - **Ctrl+Shift+T:** restore the most recent closure action. A closed tab opens in the active Explorer window; a closed window opens separately with its saved tabs. Repeat to undo older closures.
 - **Restore all closed tabs:** when enabled, the shortcut restores all saved actions (oldest first). Window groups remain separate.
@@ -23,9 +23,24 @@ History is stored locally in `%LOCALAPPDATA%\ExplorerTabHistory\history.json`; t
 4. Compile and enable the mod.
 5. Follow the [testing checklist](docs/testing-checklist.md).
 
-Target for testing: Windows 11 24H2 x64. v0.5.3 requires local Windhawk compilation and Windows validation, especially new-window creation and session recovery. The mod uses polling plus window-destruction events: very short-lived tabs, simultaneous closures, virtual locations other than This PC, and exact visual tab order or active-tab restoration are not guaranteed. Windows' own folder restoration may affect startup behavior. A failed restore retains unconfirmed entries; it may leave an empty new tab or window. For safety, back up the local history before testing this version if you need to return to an older mod.
+Target for testing: Windows 11 24H2 x64. v0.6.0 requires local Windhawk compilation and Windows validation, especially new-window creation and session recovery. The mod uses polling plus window-destruction events: very short-lived tabs, simultaneous closures, virtual locations other than This PC, and exact visual tab order or active-tab restoration are not guaranteed. Windows' own folder restoration may affect startup behavior. A failed restore retains unconfirmed entries; it may leave an empty new tab or window. For safety, back up the local history before testing this version if you need to return to an older mod.
 
 ## Development
+
+Two development sources, one installable Windhawk mod:
+
+- [`src/explorer-persistent-tab-history.cpp`](src/explorer-persistent-tab-history.cpp): existing history, session restoration, picker, settings and Windhawk entry points.
+- [`src/explorer-tab-groups.cpp`](src/explorer-tab-groups.cpp): optional native grouping UI and its lifecycle. The two module sections preserve the required include and implementation positions when generating the mod.
+- [`explorer-persistent-tab-history.wh.cpp`](explorer-persistent-tab-history.wh.cpp): generated, self-contained installable source. Do not edit it directly. This is the only file to paste into Windhawk.
+
+After changing either development source, run from the repository root (Python 3, no dependencies):
+
+```sh
+python scripts/build_windhawk.py
+python scripts/build_windhawk.py --check
+```
+
+On Windows, `py -3` can be used instead of `python`. Commit both the source changes and the regenerated `.wh.cpp` in the same PR. The script does not compile C++; compile the generated file in Windhawk.
 
 See the [development plan](docs/development-plan.md). Changes go through feature branches and PRs. Test in Windhawk before merging. No external standalone application is required; Windhawk launches a dedicated tool process.
 

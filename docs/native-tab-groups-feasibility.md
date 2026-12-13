@@ -52,10 +52,10 @@ No production source or settings change is included at this gate. Do not merge o
 
 ## Stage 1 experimental build (v0.6.0)
 
-- One existing source file, default-off `enableTabGroups` setting. The existing tool process and its history/session/picker implementation are unchanged. The optional UI bridge starts only in real Explorer processes with the flag enabled, and waits for a local Explorer window and loaded WinUI runtime.
+- Two development source files under `src/`, combined into one generated, self-contained `explorer-persistent-tab-history.wh.cpp` by `scripts/build_windhawk.py`. The `enableTabGroups` setting remains default-off. The existing tool process and its history/session/picker implementation are unchanged. The optional UI bridge starts only in real Explorer processes with the flag enabled, and waits for a local Explorer window and loaded WinUI runtime.
 - The bridge uses XAML diagnostics to discover native `TabView` instances and marshals refresh/cleanup to the UI-owning thread. It does not overwrite existing header/margin values. A native dropdown includes a disabled preview menu item; an inert `Sample` marker is placed in a reserved gap before the second visible tab, only when the layout is suitable (two to four tabs and sufficient room). No real groups or collapse behavior are implemented yet. Unsupported layouts or unavailable SDK headers should leave the normal UI alone.
 - Prototype limitation: a single diagnostics core per real Explorer process is observed. Separate processes can attach independently; additional UI threads, detach/re-attach and coexistence with other diagnostics consumers are not yet proven. Cleanup timeout retains an extra DLL reference rather than risking calls into unloaded code; restarting Explorer may be required for a fresh test.
-- Local validation: existing five portable model-test executables passed; source comparison confirms the history/session/picker subsystem is unchanged; both XAML fragments parse as XML. No Windows SDK or Windhawk runtime is available here, so this is not a compile-tested Windows build.
+- Local validation: existing five portable model-test executables passed; source comparison confirms the history/session/picker subsystem is unchanged; both XAML fragments parse as XML. The source split regenerates the identical Stage 1 installable file (byte-for-byte), and the generator rejects stale output and incorrect module markers. No Windows SDK or Windhawk runtime is available here, so this is not a compile-tested Windows build.
 
 ### Local Windows verification
 
