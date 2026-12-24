@@ -14,35 +14,16 @@
 /*
 # Explorer Persistent Tab History
 
-Press Ctrl+Shift+T in an active File Explorer window to reopen the last
-closed folder tab or entire closed Explorer window, newest closure first.
-Enable Restore all closed tabs to reopen the entire saved history from oldest
-to newest, preserving closed window groups.
+- **Ctrl+Shift+T:** Reopen the last closed tab or window.
+- **Ctrl+Shift+Y:** Browse, search and restore tabs and windows.
+- **Continue where you left off:** Optionally restore the previous session.
+- Configure the history limit, duplicate handling and bulk restoration.
 
-Press Ctrl+Shift+Y to open the Explorer tabs picker. The Windows view shows
-other open windows and expandable closed window groups. Switch or restore
-a whole window using its button; expand groups to access individual tabs.
-The Closed tabs view lists every recoverable tab, including group members.
-Restore or remove a single tab without consuming its remaining window group,
-or use Restore all to reopen the saved history and dismiss the flyout.
-Clear history requires a second confirmation click.
-
-History is saved locally and survives restarting Explorer or Windows.
-By default, history retains unique folder locations, newest closure first,
-and skips locations already open in the target Explorer window. Enable
-Allow duplicate tabs to remember and restore individual duplicate closures.
-The configurable history limit defaults to 100 closed tabs, counting tabs
-in window groups individually. Settings apply
-without disabling and re-enabling the mod.
-
-Enable Continue where you left off to recover the last open Explorer session
-on the next launch, including separate windows. This does not launch Explorer
-at Windows startup. Recently closed history is independent of session recovery.
-
-Local files: %LOCALAPPDATA%\ExplorerTabHistory\history.json and session.json
+History is saved locally and survives restarts. Disable the original File Explorer Reopen Closed Tab mod before enabling this one.
 
 Based on File Explorer Reopen Closed Tab by Armaninyow (MIT).
-Disable the original mod before enabling this one.
+
+[GitHub and full documentation](https://github.com/sudharsan-ak/explorer-tab-history)
 */
 // ==/WindhawkModReadme==
 
